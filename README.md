@@ -50,21 +50,24 @@
 |---|---|
 | 两个带专属图标的分身 | 国内分身（蓝色角标）、国际分身（紫色角标）；独立数据目录、独立深链协议，与原版**并行运行互不冲突** |
 | 四端会话互通 | 国内原版 ↔ 国内分身 ↔ 国际原版 ↔ 国际分身共享同一份会话（可关闭为“仅同品牌同步”） |
-| 登录态保留 | 分身复用同品牌原版的 `keyblob` + 登录凭证（兼容 5.13.x 新路径与旧版全局路径），**只需登录一次**，token 刷新双向跟随 |
+| 各实例账号独立 | 原版与分身可同时登录**不同账号**（国内 5.13.x 按配置目录分凭证；国际 5.12.x 给分身独立 `USERPROFILE` 主目录隔离全局凭证），在分身退出并登录新账号**不会**把原版切走 |
+| 账号库与一键切换 | 任意实例登录过的账号自动收录到 `%LOCALAPPDATA%\WorkBuddyMultiSync\accounts\<品牌>\<uid>\`；卡片上点「切换账号…」即可把任意实例切到已保存账号并直接启动，无需重新登录 |
+| 手动同步按钮 | 默认**手动同步**：点顶部「立即同步信息」即对四端做一次全量同步——同账号 / 不同账号、是否同时运行都可用；可勾选「自动同步」恢复定时+事件触发 |
+| 删除同步 | 任意一端在客户端删除会话后，下次同步把该删除传播到其他实例（以删除时间为准；若删除后另一端又继续聊过，则以较新的续聊为准，不会被误删） |
 | 防损坏同步 | 按轮次合并、按 id 去重、**重建单链 `parentId`**、校验工具调用配对，校验不过**拒绝写入**；写前整库快照 + 原子替换 |
 | 无损接手续聊 | 同步 Todo(`tasks/`)、`plans/`、子代理与工具结果目录、artifact/changes 索引、blobs、file-history；跨品牌时自动做模型映射并保留 `context_window` |
 | Skills 自动同步 | 最新版本胜出 + 补缺文件，覆盖前备份，写后 SHA-256 校验，失败自动回滚；残缺技能不传播 |
 | 体检与修复 | 一键检查并修复：工作目录缺失（4011 静默打不开）、正文损坏、重复 id、工具不配对、`parentId` 断链、`user_id` 不匹配、空间孤儿 |
-| 实时守护 | 打开原版/分身时自动同步；退出后回写；托盘常驻；活跃会话自动延后，避免写冲突（4013） |
-| 图形界面 + 命令行 | 深色 GUI（四端卡片、实时日志、体检修复、接手续聊、原理说明）+ `--launch/--sync-now/--verify/--prepare-clones` |
+| 守护与托盘 | 守护常驻托盘、每 5 秒刷新四端状态并自动收录新登录账号；活跃会话自动延后，避免写冲突（4013） |
+| 图形界面 + 命令行 | 深色 GUI（四端卡片、切换账号、立即同步信息、体检修复、接手续聊、原理说明）+ `--launch/--sync-now/--verify/--prepare-clones/--accounts/--switch-account` |
 
 ## 快速开始
 
 ### 方式 A：直接使用 Release 里的可执行文件（推荐）
 
-1. 打开本仓库的 **[Releases](https://github.com/crt278979/workbuddy-multisync/releases)** 页面，下载最新版 `WorkBuddy-MultiSync-v1.0.0.exe`（即源码构建产物 `WorkBuddy分身管家.exe`，单文件、已内嵌图标与 assets）；
+1. 打开本仓库的 **[Releases](https://github.com/crt278979/workbuddy-multisync/releases)** 页面，下载最新版 `WorkBuddy-MultiSync-v1.1.0.exe`（即源码构建产物 `WorkBuddy分身管家.exe`，单文件、已内嵌图标与 assets）；
 2. 双击运行即可（未签名，Windows SmartScreen 可能提示“未知发布者”，选择“仍要运行”）；
-3. 在界面中点击 **「初始化/修复环境」** 准备两个分身，再点 **「启动分身（先同步）」**。
+3. 在界面中点击 **「初始化/修复环境」** 准备两个分身，再点 **「启动分身（先同步）」**；之后需要同步时点顶部 **「立即同步信息」**（默认手动同步）；想换账号就点卡片上的 **「切换账号…」**。
 4. 想要带专属图标的桌面/开始菜单快捷方式，可执行 `python tools\install_release.py`（会把 exe 安装到 `%LOCALAPPDATA%\Programs\WorkBuddyMultiSync` 并创建 6 个快捷方式，见方式 C），或手动创建指向该 exe 的快捷方式并选用 `assets\` 下对应图标。
 
 ### 方式 B：从源码运行（需要 Python 3.10+，推荐 3.13）
@@ -72,9 +75,11 @@
 ```powershell
 git clone https://github.com/crt278979/workbuddy-multisync.git
 cd workbuddy-multisync
-python app_src\main.py              # 打开管理界面
+python app_src\main.py              # 打开管理界面（默认手动同步）
 python app_src\main.py --verify     # 只读体检四个实例
-python app_src\main.py --sync-now   # 命令行全量同步一次
+python app_src\main.py --sync-now   # 手动同步一次（四端全量，同账号/不同账号通用）
+python app_src\main.py --accounts   # 查看账号库中已保存的账号及其正在使用的实例
+python app_src\main.py --switch-account ai-clone <UID>   # 把某实例切换到账号库中的账号
 python app_src\main.py --launch cn  # 同步后启动国内分身并常驻托盘
 ```
 
@@ -113,11 +118,14 @@ python tools\install_release.py     # 安装到 %LOCALAPPDATA%\Programs\WorkBudd
 
 **注意事项**
 
-- **不要在任何一端点“退出登录”**：退出会写入 `.logged-out` 标记并吊销 token，导致同品牌所有实例一起登出；同步守护检测到该标记会暂停回写。需要重登时只在原版登录，分身自动跟随。
+- **各实例账号相互独立**：在分身里“退出登录”并登录新账号，只影响该分身，原版保持原账号（旧版把凭证互相同步导致原版被顶到新账号的问题已修复）。想切换某实例的账号：点卡片上的 **「切换账号…」**，选择账号库里的账号 →「切换并启动该实例」（运行中会先温和关闭，切换前自动备份当前凭证）。
+- 国际分身（AI 5.12.x）运行在独立的主目录（`%USERPROFILE%\.workbuddy-ai-2\home`），其中 `WorkBuddy`、`WorkBuddy AI`、`Downloads`、`Desktop`、`Documents` 等目录以 junction 链接回真实目录，工作目录与文件位置保持不变；它的登录凭证存放在该主目录的 `AppData\Local\CodeBuddyExtension\Data\Public\auth\` 下，因此可与原版同时登录不同账号。
+- **同步方式默认手动**：点顶部 **「立即同步信息」** 对四端做一次全量同步；勾选「自动同步」则恢复定时（默认 20 秒）+ 实例启动/退出事件触发。无论四个实例是否同一账号、是否同时运行，手动同步都可用；正在生成中的会话会自动延后（保护 4013），下次同步补齐。
+- **删除同步**：任意一端在客户端里删除会话，下次同步会把删除（软删除 `deleted_at`）同步到其他实例；若删除后另一端又继续聊过（更新时间更新），则以较新的续聊为准，不会被误删。
 - 同一会话同一时间只在一个实例里发消息；若提示 `4013 该会话正被其他 WorkBuddy 实例占用`，关闭另一端的该会话页面或退出该实例后再发。
 - 同步**不包含**定时任务（automations）定义，避免 4 个实例重复执行同一计划任务；任务产生的历史会话会正常同步。
-- 备份位于 `%LOCALAPPDATA%\WorkBuddyMultiSync\backups\{db,jsonl,skills,repairs,files}`，日志位于 `...\logs\sync.log`。
-- WorkBuddy 自动更新后若改变目录/认证结构，体检页会先报出来；本项目已适配 CN 5.11.x（扁平目录、全局认证文件）与 CN 5.13.x / AI 5.12.x（`versions\<ver>\` 目录、`<configDir>\auth\<authId>.info`）。
+- 备份位于 `%LOCALAPPDATA%\WorkBuddyMultiSync\backups\{db,jsonl,skills,repairs,files,accounts}`，账号库位于 `%LOCALAPPDATA%\WorkBuddyMultiSync\accounts\`，日志位于 `...\logs\sync.log`。
+- WorkBuddy 自动更新后若改变目录/认证结构，体检页会先报出来；本项目已适配 CN 5.11.x（扁平目录、全局认证文件）、CN 5.13.x（`versions\<ver>\`、`<configDir>\auth\<authId>.info`）与 AI 5.12.x（`versions\<ver>\`、全局 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\`）。
 
 ## 为什么别的同步工具会把对话“同步坏”
 
@@ -163,7 +171,7 @@ python app_src\main.py --verify
 
 已验证的结果（Windows 11 + Python 3.13.0，CN 5.13.2 / AI 5.12.4）：
 
-- `tests/test_synthetic.py`：**ALL SYNTHETIC TESTS PASSED** —— 模型映射（同 ID/别名/同族/默认/空目录）、分叉合并（双分支保留、单链可达、幂等、损坏/未配对拒绝）、四端同步（集合一致、已删除会话不传播、uid/transport/cloud 字段规范、正文哈希一致、Todo/plans/子代理文件同步）、模型映射与重复同步零漂移、Skills 同步与残缺拦截 + 备份、四端体检 0 问题、破坏后自动修复。
+- `tests/test_synthetic.py`：**ALL SYNTHETIC TESTS PASSED** —— 模型映射（同 ID/别名/同族/默认/空目录）、分叉合并（双分支保留、单链可达、幂等、损坏/未配对拒绝）、四端同步（集合一致、uid/transport/cloud 字段规范、正文哈希一致、Todo/plans/子代理文件同步）、模型映射与重复同步零漂移、Skills 同步与残缺拦截 + 备份、四端体检 0 问题、破坏后自动修复、**账号库（同/不同账号独立、自动收录、一键切换）**、**国际分身独立 home 隔离**、**删除同步（一端删除→四端软删除；删除后继续聊则以新续聊为准）**、**手动同步模式判定**。
 - `tests/test_core.py`：真实 21 个会话正文全部通过严格校验；真实会话上的分叉合并、四端模拟互通、分叉续聊收敛、Skills、体检、修复全部通过。
 - `tests/test_e2e_clone.py`：真实启动国内分身与国际分身，日志确认 **恢复为原账号登录态**（`Restored auth session from file, userId: …` / `AuthDoInitProbe hasSession=true`），通过 DevTools 协议读取真实窗口文本，确认昵称与跨品牌同步来的会话可见；优雅关闭后回写同步成功。
 - `--verify`：四端 `db_ok=True sessions=10 healthy=10 issues=0`。

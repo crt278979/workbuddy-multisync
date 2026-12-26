@@ -62,6 +62,62 @@ def cmd_verify() -> int:
     return 0 if total == 0 else 2
 
 
+def cmd_accounts() -> int:
+    from wbms.accounts import list_accounts, usage_map
+    from wbms.profiles import build_profiles
+
+    profiles = build_profiles()
+    usage = usage_map(profiles)
+    accs = list_accounts()
+    if not accs:
+        print("账号库为空：请先在任一实例登录一次账号（登录后会自动收录）。")
+        return 0
+    for m in accs:
+        brand = m.get("brand")
+        uid = m.get("uid") or ""
+        used = "、".join(profiles[k].label for k in usage.get(uid, []))
+        upd = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(m.get("updated_at") or 0) / 1000))
+        print(
+            f"[{'国内' if brand == 'cn' else '国际'}] {m.get('nickname') or '(未命名)'}  UID {uid}  "
+            f"{'使用中: ' + used if used else '未使用'}  auth={str(m.get('auth_sha256') or '')[:10]}  updated={upd}"
+        )
+    return 0
+
+
+def cmd_switch_account(profile_key: str, uid: str) -> int:
+    from wbms.accounts import AccountError, apply_account, list_accounts
+    from wbms.launcher import close_profile, get_profile_pids
+    from wbms.sync_engine import SyncEngine
+
+    engine = SyncEngine()
+    if profile_key not in engine.profiles:
+        print("未知实例:", profile_key, "｜可选:", ", ".join(engine.profiles.keys()))
+        return 2
+    p = engine.profiles[profile_key]
+    accs = list_accounts(p.brand)
+    match = [m for m in accs if m.get("uid") == uid or (m.get("uid") or "").startswith(uid)]
+    if not match:
+        print(f"账号库中没有匹配的账号: {uid}（用 --accounts 查看已保存账号）")
+        return 2
+    if len(match) > 1:
+        print("UID 前缀匹配到多个账号，请提供完整 UID")
+        return 2
+    target_uid = match[0]["uid"]
+    if get_profile_pids(p):
+        print(f"正在关闭 {p.label} 以切换账号…")
+        if not close_profile(engine, profile_key, log=lambda lv, m: print(f"[{lv}] {m}")):
+            print("关闭失败，已取消切换")
+            return 1
+        time.sleep(1.0)
+    try:
+        res = apply_account(p, target_uid, backup_root=engine.backups_root, log=lambda lv, m: print(f"[{lv}] {m}"))
+    except AccountError as e:
+        print("切换失败:", e)
+        return 1
+    print(f"OK: {res['profile']} -> {res['nickname'] or target_uid[:8]} ({target_uid})")
+    return 0
+
+
 def cmd_prepare_clones() -> int:
     from wbms.sync_engine import SyncEngine
 
@@ -145,11 +201,17 @@ def main(argv=None) -> int:
     ap.add_argument("--prepare-clones", action="store_true", help="初始化/修复两个分身环境")
     ap.add_argument("--tray-only", action="store_true", help="仅启动后台同步守护托盘（开机自启用）")
     ap.add_argument("--refresh-clone", choices=["cn", "ai"], help="刷新运行中的分身窗口界面")
+    ap.add_argument("--accounts", action="store_true", help="列出账号库中已保存的账号及其正在使用的实例")
+    ap.add_argument("--switch-account", nargs=2, metavar=("PROFILE", "UID"), help="把某实例（cn-main/cn-clone/ai-main/ai-clone）切换到账号库中的指定账号")
     ap.add_argument("--version", action="store_true")
     args = ap.parse_args(argv)
     if args.version:
         print(f"{APP_DISPLAY_NAME} v{__version__}")
         return 0
+    if args.accounts:
+        return cmd_accounts()
+    if args.switch_account:
+        return cmd_switch_account(args.switch_account[0], args.switch_account[1])
     if args.sync_now:
         return cmd_sync_now()
     if args.verify:

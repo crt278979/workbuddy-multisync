@@ -7,7 +7,7 @@ import time
 from typing import Callable, Optional
 
 from .paths import close_process_tree_gracefully, list_workbuddy_processes, norm_cmp
-from .profiles import InstanceProfile, profiles_with_runtime
+from .profiles import InstanceProfile, ensure_clone_home, profiles_with_runtime
 
 LogFn = Callable[[str, str], None]
 
@@ -55,6 +55,12 @@ def build_launch_spec(
         env["WORKBUDDY_INSTANCE_NUMBER"] = p.instance_number or "2"
         env["WORKBUDDY_DEEPLINK_SCHEMES"] = p.scheme
         argv.append(f"--user-data-dir={p.user_data_dir}")
+        # AI 5.12.x stores its credential under <homedir>/AppData/Local/CodeBuddyExtension/...,
+        # so the AI clone gets its own isolated home (USERPROFILE/HOME) to keep its own account.
+        clone_home = ensure_clone_home(p)
+        if clone_home:
+            env["USERPROFILE"] = clone_home
+            env["HOME"] = clone_home
         port = debug_port if debug_port is not None else CLONE_DEBUG_PORTS.get(p.key)
         if port:
             argv.append(f"--remote-debugging-port={int(port)}")

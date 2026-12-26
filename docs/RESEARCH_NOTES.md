@@ -29,13 +29,14 @@
 - 国内版：5.11.x 为 `D:\workbuddy\WorkBuddy.exe`（进程名 `WorkBuddy.exe`）；5.13.2 自动更新后变为 `D:\workbuddy\versions\5.13.2\WorkBuddy-app.exe`（进程名 `WorkBuddy-app.exe`），根目录 `WorkBuddy.exe` 变为启动桩。
 - 因此 `profiles.py` 同时支持两种布局（`_pick_versioned_exe` 取最高版本），进程枚举同时包含四种进程名。
 
-### 2.3 登录凭证
+### 2.3 登录凭证（5.12.x 与 5.13.x 不同！）
 
-- 旧版（≤5.12）：`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\<authId>.info`（CN：`workbuddy-desktop.info`；AI：`workbuddy-desktop-ai.info`）。
-- 5.13.x：`<configDir>/auth/<authId>.info`，带 `.migrated` 标记与自动迁移逻辑。
-- `.info` 用编译进 Electron 的固定 `protectorKey` 包裹的用户密钥加密，该密钥存于 `<configDir>/keyblob` → 同品牌克隆必须持有与**原版一致**的 `keyblob`。
-- 登出标记：`<auth_file>.logged-out`。
-- 客户端有文件监视器，外部更新 `.info` 后会热加载新 token → 同步凭证文件即可让原版/分身共享同一登录态。
+- **CN 5.13.x**：`resolveDaemonAuthFilePath(env)` = `join(env.WORKBUDDY_CONFIG_DIR || 默认配置目录, "auth", "<authId>.info")` → 每个 configDir 一份；旧全局路径只在目标缺失时一次性迁移，写 `.migrated` 标记（`result=copied/none/logged-out`）。旧版（≤5.12）使用 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\<authId>.info`。
+- **AI 5.12.4**：`FileAuthenticationStorage.getAuthSavePath()` = `join(filePathService.sharedDataPath, "auth", "<authId>.info")`，其中 `FilePathServiceImpl.basePath = os.homedir()/AppData/Local/CodeBuddyExtension`、`sharedDataPath = basePath/Data/Public` → 即 `<homedir>/AppData/Local/CodeBuddyExtension/Data/Public/auth/<authId>.info`。`os.homedir()` 在 Windows 上读 `USERPROFILE`，因此给国际分身设置独立 `USERPROFILE` 即可让它拥有独立凭证文件。
+- `.info` 为明文 JSON：`account`（uid/uin/email、`$wbEncrypted` 昵称信封）、`auth`（`$wbEncrypted` 的 access/refresh token、`expiresAt`、`refreshExpiresAt`、`sessionState`、`domain`）、`accounts`/`allAccounts`（历史账号资料，无 token）。信封 `keyId` 由 `<configDir>/keyblob` 中的设备密钥解开；`keyblob` 不随账号切换变化。
+- 登出：写 `<authFile>.logged-out`（内容为时间戳/随机标记）以及诊断用 `<authFile>.logout-origin.json`；登录成功会 retire 该标记并重写 `.info`。
+- 启动时 `FileAuthenticationStorage.restore()` 读 `.info` → `Restored auth session from file, userId: <uid>`；`FileAuthenticationStorage` 有文件监视器，外部原子替换 `.info` 会热加载（`External change applied to session`），token 刷新后会回写 `.info`（文件大小可能变化）。
+- 结论：早期版本在分身里登录新账号会把原版顶到新账号，根因是（a）AI 5.12.4 两实例共享同一全局凭证；（b）旧同步逻辑还主动在实例间镜像凭证。v1.1.0 起：默认不再镜像；AI 分身改用独立 `USERPROFILE`（`<clone>\home`，共享目录用 junction 链回真实目录）；CN 5.13.x 天然按配置目录隔离。
 
 ### 2.4 数据库与可见性
 

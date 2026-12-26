@@ -164,6 +164,12 @@ class SyncEngine:
         os.makedirs(clone.config_dir, exist_ok=True)
         os.makedirs(clone.user_data_dir, exist_ok=True)
 
+        # Remember the original's current account before seeding a brand-new clone with it.
+        with contextlib.suppress(Exception):
+            from .accounts import capture_profile
+
+            capture_profile(orig, backup_root=self.backups_root, reason="before-clone-seed", log=self.log)
+
         # Seed clone DB from same-brand original ONLY when clone has no DB yet and is not running
         if not clone_running and not os.path.isfile(clone.db_path) and os.path.isfile(orig.db_path):
             ok_pre, msg_pre = integrity_check(orig.db_path)
@@ -243,9 +249,24 @@ class SyncEngine:
         }
         self.log("INFO", f"开始同步（{reason}）｜四端互通={'开' if cfg.get('cross_brand', True) else '关(仅同品牌对)'}")
 
-        # Keep same-brand login token files in sync (5.13.x per-config auth + legacy global)
+        # Keep an account vault of everything seen in any instance (read-only for the instances
+        # themselves). Credentials are NOT mirrored between instances by default: each instance
+        # keeps its own login account (auth_mode=independent).
         try:
-            auth_actions = sync_auth_pair(self.profiles, self.backups_root, self.log)
+            from .accounts import capture_all
+
+            captured = capture_all(self.profiles, backup_root=self.backups_root, log=self.log)
+            if captured:
+                report["accounts_captured"] = [
+                    f"{m.get('brand')}:{m.get('nickname') or (m.get('uid') or '')[:8]}" for m in captured
+                ]
+        except Exception as e:
+            report["warnings"].append(f"账号库收录跳过: {e}")
+
+        # Legacy "follow" mode: mirror newest credential to the same-brand original.
+        auth_mode = str(cfg.get("auth_mode", "independent"))
+        try:
+            auth_actions = sync_auth_pair(self.profiles, self.backups_root, self.log, mode=auth_mode)
             if auth_actions:
                 report["auth_sync"] = auth_actions
         except Exception as e:
@@ -302,7 +323,7 @@ class SyncEngine:
         self.log(
             "OK",
             f"同步完成（{report['duration_ms']}ms）｜会话: 新增/更新合计写入 {s.get('sessions_written', 0)} 项次，"
-            f"延后活跃会话 {s.get('deferred_active', 0)} 项次｜Skills: 更新 {sk.get('skills_updated', 0)} 个，"
+            f"删除同步 {s.get('deleted', 0)} 项次，延后活跃会话 {s.get('deferred_active', 0)} 项次｜Skills: 更新 {sk.get('skills_updated', 0)} 个，"
             f"校验 {'全部通过' if sk.get('verify_failures', 0) == 0 else '有失败需查看日志'}",
         )
         self._write_last_report()
@@ -464,15 +485,46 @@ class SyncEngine:
                     continue
                 catalog.setdefault(sid, []).append(pk)
 
+        # Tombstones: a soft-delete made on one instance propagates to the others when the
+        # deletion is at least as new as every live copy (i.e. nobody continued it afterwards).
+        tombstones: dict[str, int] = {}
+        for pk, (sessions, _, _) in snap_data.items():
+            for sid, row in sessions.items():
+                da = row.get("deleted_at")
+                if da is None:
+                    continue
+                try:
+                    da_i = int(da)
+                except (TypeError, ValueError):
+                    continue
+                if da_i > tombstones.get(sid, -1):
+                    tombstones[sid] = da_i
+        delete_plan: dict[str, int] = {}
+        for sid, del_at in tombstones.items():
+            live_pks = catalog.get(sid) or []
+            if not live_pks:
+                continue  # no live copy anywhere -> nothing to propagate
+            live_newest = max(
+                max(
+                    int(snap_data[pk][0][sid].get("updated_at") or 0),
+                    int(snap_data[pk][0][sid].get("last_activity_at") or 0),
+                )
+                for pk in live_pks
+            )
+            if del_at >= live_newest:
+                delete_plan[sid] = del_at
+                catalog.pop(sid, None)  # never re-insert a session deleted on another instance
+
         out = {
             "total_catalog": len(catalog),
             "sessions_written": 0,
             "inserted": 0,
             "updated": 0,
+            "deleted": 0,
             "deferred_active": 0,
             "skipped_invalid": 0,
             "cwd_repaired": 0,
-            "per_target": {k: {"inserted": 0, "updated": 0, "deferred": 0} for k in self.profiles},
+            "per_target": {k: {"inserted": 0, "updated": 0, "deferred": 0, "deleted": 0} for k in self.profiles},
         }
 
         # Per-pass merged transcript cache
@@ -524,6 +576,46 @@ class SyncEngine:
             scope_groups.append(["ai-main", "ai-clone"])
 
         for scope_keys in scope_groups:
+            # --- Propagate deletions (tombstones) inside this scope ---
+            for sid, del_at in delete_plan.items():
+                if not any(sid in snap_data.get(k, ({}, {}, {}))[0] for k in scope_keys):
+                    continue
+                del_title = ""
+                for k in scope_keys:
+                    r = snap_data.get(k, ({}, {}, {}))[0].get(sid)
+                    if r:
+                        del_title = del_title or str(r.get("title") or r.get("custom_title") or "")
+                for tk in scope_keys:
+                    t = self.profiles[tk]
+                    if not os.path.isfile(t.db_path):
+                        continue
+                    try:
+                        ro = sqlite3.connect(f"file:{t.db_path}?mode=ro", uri=True, timeout=5)
+                        ro.row_factory = sqlite3.Row
+                        row = ro.execute("SELECT id, deleted_at, status FROM sessions WHERE id=?", (sid,)).fetchone()
+                        ro.close()
+                    except Exception:
+                        row = None
+                    if row is None or row["deleted_at"] is not None:
+                        continue
+                    if runtime.get(tk, {}).get("running") and str(row["status"] or "") in ACTIVE_SESSION_STATUS:
+                        out["deferred_active"] += 1
+                        out["per_target"][tk]["deferred"] += 1
+                        continue
+                    try:
+                        if tk not in db_backup_done:
+                            bdir = self.backups_root / "db" / backup_pass_id
+                            bdir.mkdir(parents=True, exist_ok=True)
+                            snapshot_db(t.db_path, str(bdir / f"{tk}_workbuddy.db"))
+                            db_backup_done.add(tk)
+                        with write_tx(t.db_path) as con:
+                            con.execute("UPDATE sessions SET deleted_at=? WHERE id=? AND deleted_at IS NULL", (int(del_at), sid))
+                        out["deleted"] += 1
+                        out["per_target"][tk]["deleted"] += 1
+                        self.log("INFO", f"{t.label}：会话「{(del_title or sid)[:24]}」已按另一端的删除操作同步删除")
+                    except Exception as e:
+                        report["warnings"].append(f"{t.label} 删除同步失败 {sid[:8]}: {e}")
+
             # Sub-catalog per scope
             sub_catalog: dict[str, list[str]] = {}
             for sid, src_pks in catalog.items():
@@ -654,12 +746,12 @@ class SyncEngine:
                         except Exception:
                             pass
 
-                    # Respect local soft-delete on target unless source is newer than deletion time
+                    # Respect a local soft-delete on target unless a source was updated after it
                     if target_existing_row and target_existing_row.get("deleted_at") is not None:
                         t_del = int(target_existing_row.get("deleted_at") or 0)
                         src_upd = max(int(ref_row.get("updated_at") or 0), int(ref_row.get("last_activity_at") or 0))
-                        if t_del >= src_upd and tk in src_pks:
-                            continue  # deleted locally on target itself after source activity -> leave deleted
+                        if t_del >= src_upd:
+                            continue  # deleted locally after the source's last activity -> leave deleted
 
                     eff_status = None
                     if str(ref_row.get("status") or "") in ACTIVE_SESSION_STATUS:

@@ -9,6 +9,7 @@ Run:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -330,7 +331,16 @@ def _seed_main_profile(p: InstanceProfile, uid: str, nickname: str, models: list
     (cfg / "storage" / "skeleton" / "account-snapshot.json").write_text(
         json.dumps({"version": 1, "primary": {"uid": uid, "nickname": nickname}}, ensure_ascii=False), encoding="utf-8"
     )
-    (cfg / "auth" / f"{p.auth_id}.info").write_text(json.dumps({"token": f"synthetic-{brand}"}), encoding="utf-8")
+    from wbms.profiles import auth_file_path
+
+    if brand == "cn":
+        (cfg / "auth" / f"{p.auth_id}.info").write_text(json.dumps({"token": f"synthetic-{brand}"}), encoding="utf-8")
+    else:
+        # AI 5.12.x credential lives at the per-user global path (isolated via LOCALAPPDATA in tests)
+        af = auth_file_path(p)
+        os.makedirs(os.path.dirname(af), exist_ok=True)
+        with open(af, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"token": f"synthetic-{brand}"}))
     (cfg / f"user-{uid}-personal" / "SOUL.md").write_text(f"# soul {brand}\n", encoding="utf-8")
     (cfg / "memory" / f"{uid}_memory.md").write_text(f"# memory {brand}\n", encoding="utf-8")
     (cfg / "local_storage" / "demo.info").write_text('"demo"', encoding="utf-8")
@@ -556,9 +566,13 @@ def test_four_way_sync(tmp: Path, profiles: dict[str, InstanceProfile], meta: di
         assert sha256_file(os.path.join(c.config_dir, "keyblob")) == sha256_file(os.path.join(o.config_dir, "keyblob"))
         assert Path(c.config_dir, "device-id").read_bytes() == Path(o.config_dir, "device-id").read_bytes()
         assert Path(c.config_dir, "settings.json").is_file()
-        assert Path(c.config_dir, "auth", f"{c.auth_id}.info").is_file()
-        assert Path(c.config_dir, "auth", f"{c.auth_id}.info.migrated").is_file()
-    print("  分身初始化：DB 种子 / keyblob / device-id / 设置 / 登录凭证(.info+.migrated) 对齐 ✓")
+        from wbms.profiles import clone_auth_target_path
+
+        c_auth = clone_auth_target_path(c)
+        assert Path(c_auth).is_file(), f"{clone_key} credential not seeded at {c_auth}"
+        if c.brand == "cn":
+            assert Path(c_auth + ".migrated").is_file()
+    print("  分身初始化：DB 种子 / keyblob / device-id / 设置 / 登录凭证（各实例自己的路径）对齐 ✓")
 
     # 3b. full sync
     rep = engine.sync_all(reason="synthetic-4way", force_full=True, runtime=rt)
@@ -714,6 +728,289 @@ def test_four_way_sync(tmp: Path, profiles: dict[str, InstanceProfile], meta: di
     print("  体检修复：破坏的 JSONL + 错误 user_id 自动修复并通过体检 ✓")
 
 
+def test_account_vault():
+    print("== 4. 账号库：各实例账号独立、自动收录、一键切换 ==")
+    from wbms import accounts
+    from wbms.profiles import auth_file_path
+
+    tmp = Path(tempfile.mkdtemp(prefix="wbms_vault_"))
+    try:
+        profiles, _meta = build_fixture(tmp)
+        cfg = {
+            "cross_brand": True, "sync_skills": False, "sync_user_config": True, "cross_brand_identity": False,
+            "auto_daemon": False, "sync_interval_sec": 20, "repair_missing_cwd": True, "auth_mode": "independent",
+        }
+        engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
+        rt = {k: {"running": False} for k in profiles}
+        cn_main, cn_clone = profiles["cn-main"], profiles["cn-clone"]
+
+        def write_identity(p, uid, nick, token):
+            """Write a realistic credential JSON + account snapshot for an instance."""
+            v2 = Path(auth_file_path(p))
+            v2.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "account": {"uid": uid, "uin": "1000" + uid[-4:], "nickname": {"$wbEncrypted": 1}},
+                "auth": {"accessToken": token, "refreshToken": token + "-r", "expiresAt": 1829812468220, "refreshExpiresAt": 1829812468220},
+                "accounts": [{"uid": uid}],
+                "allAccounts": [{"uid": uid}],
+            }
+            v2.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            snap = Path(p.config_dir) / "storage" / "skeleton" / "account-snapshot.json"
+            snap.parent.mkdir(parents=True, exist_ok=True)
+            snap.write_text(
+                json.dumps({"primary": {"version": 1, "uid": uid, "nickname": nick, "type": "personal"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+        write_identity(cn_main, CN_UID, "合成用户甲", "tok-A")
+        write_identity(profiles["ai-main"], AI_UID, "合成用户乙", "tok-AI")
+
+        # fresh clone is seeded with the original's account as its starting point
+        engine.ensure_clone_ready("cn-clone", runtime=rt)
+        assert accounts.current_identity(cn_clone)["uid"] == CN_UID
+        accs = {a["uid"]: a for a in accounts.list_accounts("cn")}
+        assert CN_UID in accs and accs[CN_UID]["nickname"] == "合成用户甲", accs
+        orig_auth_bytes = Path(auth_file_path(cn_main)).read_bytes()
+
+        # --- the reported bug: log out in the clone, then log into a NEW account there ---
+        v2_clone = Path(auth_file_path(cn_clone))
+        v2_clone.unlink()
+        (v2_clone.parent / (v2_clone.name + ".logged-out")).write_text("2026-12-26T09:00:00.000Z", encoding="utf-8")
+        rt_now = {k: {"running": False} for k in profiles}
+        engine.sync_all(reason="after-clone-logout", force_full=True, runtime=rt_now)
+        assert accounts.current_identity(cn_clone)["logged_out"] is True
+        assert accounts.current_identity(cn_main)["uid"] == CN_UID, "original must stay logged in"
+        assert Path(auth_file_path(cn_main)).read_bytes() == orig_auth_bytes, "original credential was modified!"
+
+        NEW_UID = "99999999-9999-4999-8999-999999999999"
+        write_identity(cn_clone, NEW_UID, "小号新账号", "tok-B")
+        with contextlib.suppress(OSError):
+            (v2_clone.parent / (v2_clone.name + ".logged-out")).unlink()
+        engine.sync_all(reason="after-clone-new-login", force_full=True, runtime=rt_now)
+        assert accounts.current_identity(cn_main)["uid"] == CN_UID, "original was dragged to the new account!"
+        assert accounts.current_identity(cn_clone)["uid"] == NEW_UID
+        assert Path(auth_file_path(cn_main)).read_bytes() == orig_auth_bytes
+        accs = {a["uid"]: a for a in accounts.list_accounts("cn")}
+        assert CN_UID in accs and NEW_UID in accs, accs.keys()
+        assert accs[NEW_UID]["nickname"] == "小号新账号"
+        usage = accounts.usage_map(profiles)
+        assert usage.get(CN_UID) == ["cn-main"] and usage.get(NEW_UID) == ["cn-clone"], usage
+        print("  分身退出并登录新账号后：原版保持旧账号，分身使用新账号，凭证不再互相同步 ✓")
+
+        # "初始化/修复环境" must not reset the clone's own account
+        engine.ensure_clone_ready("cn-clone", runtime=rt_now)
+        assert accounts.current_identity(cn_clone)["uid"] == NEW_UID, "ensure_clone_ready overwrote clone account"
+        print("  「初始化/修复环境」不会把分身账号重置回原版账号 ✓")
+
+        # switch the clone back to the old account via the vault, then to the new one again
+        res = accounts.apply_account(cn_clone, CN_UID, backup_root=engine.backups_root, log=log)
+        assert res["uid"] == CN_UID and accounts.current_identity(cn_clone)["uid"] == CN_UID
+        assert Path(auth_file_path(cn_clone)).read_bytes() == orig_auth_bytes
+        accounts.apply_account(cn_clone, NEW_UID, backup_root=engine.backups_root, log=log)
+        assert accounts.current_identity(cn_clone)["uid"] == NEW_UID
+        assert accounts.current_identity(cn_clone)["nickname"] == "小号新账号"
+        print("  账号库一键切换：分身 新账号 ↔ 旧账号 切换成功，凭证与账号快照同步写入 ✓")
+
+        # logged-out instance: never captured; applying a vault account clears the marker
+        v2_clone.unlink()
+        (v2_clone.parent / (v2_clone.name + ".logged-out")).write_text("x", encoding="utf-8")
+        assert accounts.capture_profile(cn_clone, log=log) is None, "logged-out instance must not be captured"
+        accounts.apply_account(cn_clone, NEW_UID, backup_root=engine.backups_root, log=log)
+        assert not (v2_clone.parent / (v2_clone.name + ".logged-out")).exists()
+        assert (v2_clone.parent / (v2_clone.name + ".migrated")).is_file()
+        assert accounts.current_identity(cn_clone)["uid"] == NEW_UID
+        print("  已退出登录的实例：不会被收录；从账号库切换后自动清除登出标记并恢复登录 ✓")
+
+        # the original can be switched too, and an unknown account raises a clear error
+        accounts.apply_account(cn_main, NEW_UID, backup_root=engine.backups_root, log=log)
+        assert accounts.current_identity(cn_main)["uid"] == NEW_UID
+        accounts.apply_account(cn_main, CN_UID, backup_root=engine.backups_root, log=log)
+        assert accounts.current_identity(cn_main)["uid"] == CN_UID
+        try:
+            accounts.apply_account(cn_main, "no-such-uid", log=log)
+            raise AssertionError("expected AccountError")
+        except accounts.AccountError:
+            pass
+        print("  原版同样可切换；未知账号给出明确报错 ✓")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_ai_home_isolation():
+    print("== 5. 国际版（5.12.x 全局凭证）：分身独立 home，主号与分身可同时不同账号 ==")
+    from wbms import accounts
+    from wbms.launcher import build_launch_spec
+    from wbms.profiles import (
+        auth_file_path,
+        clone_auth_target_path,
+        get_uid,
+        isolated_home_dir,
+    )
+
+    tmp = Path(tempfile.mkdtemp(prefix="wbms_aihome_"))
+    try:
+        profiles, _meta = build_fixture(tmp)
+        cfg = {
+            "cross_brand": True, "sync_skills": False, "sync_user_config": True, "cross_brand_identity": False,
+            "auto_daemon": False, "sync_interval_sec": 20, "repair_missing_cwd": True, "auth_mode": "independent",
+        }
+        engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
+        rt = {k: {"running": False} for k in profiles}
+        ai_main, ai_clone = profiles["ai-main"], profiles["ai-clone"]
+
+        def write_identity(p, uid, nick, token):
+            fp = Path(auth_file_path(p))
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "account": {"uid": uid, "uin": "2000" + uid[-4:], "nickname": {"$wbEncrypted": 1}},
+                "auth": {"accessToken": token, "refreshToken": token + "-r", "expiresAt": 1829812468220, "refreshExpiresAt": 1829812468220},
+                "accounts": [{"uid": uid}], "allAccounts": [{"uid": uid}],
+            }
+            fp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            snap = Path(p.config_dir) / "storage" / "skeleton" / "account-snapshot.json"
+            snap.parent.mkdir(parents=True, exist_ok=True)
+            snap.write_text(
+                json.dumps({"primary": {"version": 1, "uid": uid, "nickname": nick, "type": "personal"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+        write_identity(ai_main, AI_UID, "合成用户乙", "tok-AI")
+        main_auth = Path(auth_file_path(ai_main))
+        assert "CodeBuddyExtension" in str(main_auth), main_auth
+        main_bytes = main_auth.read_bytes()
+
+        # AI clone uses an isolated home; its credential path is inside that home, not the global one
+        clone_home = isolated_home_dir(ai_clone)
+        assert clone_home and Path(clone_auth_target_path(ai_clone)).is_relative_to(Path(clone_home))
+        assert Path(auth_file_path(ai_clone)) == Path(clone_auth_target_path(ai_clone))
+        assert Path(auth_file_path(ai_clone)) != main_auth
+
+        # fresh AI clone is seeded with the original's account at its own isolated path
+        engine.ensure_clone_ready("ai-clone", runtime=rt)
+        clone_auth = Path(auth_file_path(ai_clone))
+        assert clone_auth.is_file() and clone_auth.read_bytes() == main_bytes
+        assert get_uid(ai_main) == AI_UID and get_uid(ai_clone) == AI_UID
+        assert accounts.current_identity(ai_clone)["uid"] == AI_UID
+
+        # AI clone logs out and logs into a NEW account at its own path
+        clone_auth.unlink()
+        (clone_auth.parent / (clone_auth.name + ".logged-out")).write_text("x", encoding="utf-8")
+        engine.sync_all(reason="ai-clone-logout", force_full=True, runtime=rt)
+        assert accounts.current_identity(ai_clone)["logged_out"] is True
+        assert get_uid(ai_main) == AI_UID and main_auth.read_bytes() == main_bytes
+        NEW_UID = "88888888-8888-4888-8888-888888888888"
+        write_identity(ai_clone, NEW_UID, "国际小号", "tok-AI-B")
+        with contextlib.suppress(OSError):
+            (clone_auth.parent / (clone_auth.name + ".logged-out")).unlink()
+        engine.sync_all(reason="ai-clone-new-login", force_full=True, runtime=rt)
+        assert get_uid(ai_main) == AI_UID and main_auth.read_bytes() == main_bytes, "AI original must stay on its account"
+        assert get_uid(ai_clone) == NEW_UID, "AI clone must be on the new account"
+        accs = {a["uid"]: a for a in accounts.list_accounts("ai")}
+        assert AI_UID in accs and NEW_UID in accs and accs[NEW_UID]["nickname"] == "国际小号"
+        usage = accounts.usage_map(profiles)
+        assert usage.get(AI_UID) == ["ai-main"] and usage.get(NEW_UID) == ["ai-clone"], usage
+
+        # "初始化/修复环境" keeps the clone's own account
+        engine.ensure_clone_ready("ai-clone", runtime=rt)
+        assert get_uid(ai_clone) == NEW_UID and main_auth.read_bytes() == main_bytes
+
+        # switching the AI clone back and forth via the vault writes to its isolated path only
+        accounts.apply_account(ai_clone, AI_UID, backup_root=engine.backups_root, log=log)
+        assert clone_auth.read_bytes() == main_bytes and get_uid(ai_clone) == AI_UID
+        accounts.apply_account(ai_clone, NEW_UID, backup_root=engine.backups_root, log=log)
+        assert get_uid(ai_clone) == NEW_UID and get_uid(ai_main) == AI_UID and main_auth.read_bytes() == main_bytes
+
+        # launch spec: AI clone gets its own USERPROFILE/HOME; CN clone and originals keep the real one
+        _argv, env_ai_clone, _cwd = build_launch_spec(ai_clone)
+        assert env_ai_clone.get("USERPROFILE") == clone_home and env_ai_clone.get("HOME") == clone_home, env_ai_clone.get("USERPROFILE")
+        _argv, env_cn_clone, _cwd = build_launch_spec(profiles["cn-clone"])
+        assert env_cn_clone.get("USERPROFILE") == os.environ.get("USERPROFILE"), "CN clone must keep the real USERPROFILE"
+        _argv, env_ai_main, _cwd = build_launch_spec(ai_main)
+        assert env_ai_main.get("USERPROFILE") == os.environ.get("USERPROFILE"), "AI original must keep the real USERPROFILE"
+        print("  国际分身使用独立 home 凭证（<分身目录>\\home\\AppData\\...\\auth\\*.info），原版仍读全局凭证 ✓")
+        print("  国际分身退出并登录新账号：原版保持旧账号，分身使用新账号；账号库收录两者并可一键互换 ✓")
+        print("  启动参数：仅国际分身注入 USERPROFILE/HOME，国内分身与原版不受影响 ✓")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_deletion_propagation_and_manual_mode():
+    print("== 6. 删除同步（一端删除 → 四端同步删除）与手动同步模式 ==")
+    from wbms.daemon import SyncDaemon
+
+    tmp = Path(tempfile.mkdtemp(prefix="wbms_del_"))
+    try:
+        profiles, _meta = build_fixture(tmp)
+        cfg = {
+            "cross_brand": True, "sync_skills": False, "sync_user_config": False, "cross_brand_identity": False,
+            "auto_daemon": True, "sync_mode": "manual", "sync_interval_sec": 20, "repair_missing_cwd": True,
+        }
+        engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
+        rt = {k: {"running": False} for k in profiles}
+        engine.ensure_clone_ready("cn-clone", runtime=rt)
+        engine.ensure_clone_ready("ai-clone", runtime=rt)
+        rep = engine.sync_all(reason="seed", force_full=True, runtime=rt)
+        assert not rep["errors"], rep["errors"]
+
+        def row_state(sid):
+            out = {}
+            for k, p in profiles.items():
+                con = sqlite3.connect(p.db_path)
+                r = con.execute("SELECT deleted_at, title, updated_at FROM sessions WHERE id=?", (sid,)).fetchone()
+                con.close()
+                out[k] = r
+            return out
+
+        # --- 1) deletion on one instance propagates to all others ---
+        del_at = int(time.time() * 1000) + 5000
+        con = sqlite3.connect(profiles["cn-clone"].db_path)
+        con.execute("UPDATE sessions SET deleted_at=? WHERE id=?", (del_at, S_CN4_ACTIVE))
+        con.commit()
+        con.close()
+        rep2 = engine.sync_all(reason="after-delete", force_full=True, runtime=rt)
+        assert not rep2["errors"], rep2["errors"]
+        assert rep2["sessions"].get("deleted", 0) >= 3, rep2["sessions"]
+        for k, r in row_state(S_CN4_ACTIVE).items():
+            assert r is not None and r[0] == del_at, f"{k} deletion not propagated: {r}"
+        for k, p in profiles.items():
+            con = sqlite3.connect(p.db_path)
+            n = con.execute("SELECT COUNT(*) FROM sessions WHERE id=? AND deleted_at IS NULL", (S_CN4_ACTIVE,)).fetchone()[0]
+            con.close()
+            assert n == 0, f"{k} still shows deleted session"
+        print("  国内分身删除会话 → 下次同步后四端全部软删除（deleted_at 一致，不再出现在列表）✓")
+
+        # --- 2) a live copy continued AFTER the deletion wins (no accidental delete) ---
+        del_at2 = int(time.time() * 1000) + 10000
+        con = sqlite3.connect(profiles["ai-main"].db_path)
+        con.execute("UPDATE sessions SET deleted_at=? WHERE id=?", (del_at2, S_CN2))
+        con.commit()
+        con.close()
+        newer = del_at2 + 60000
+        con = sqlite3.connect(profiles["cn-clone"].db_path)
+        con.execute("UPDATE sessions SET updated_at=?, last_activity_at=?, title='删除后另一端继续' WHERE id=?", (newer, newer, S_CN2))
+        con.commit()
+        con.close()
+        rep3 = engine.sync_all(reason="after-delete-but-continued", force_full=True, runtime=rt)
+        assert not rep3["errors"], rep3["errors"]
+        for k, r in row_state(S_CN2).items():
+            assert r is not None and r[0] is None, f"{k} wrongly deleted: {r}"
+            assert r[1] == "删除后另一端继续", f"{k} title not synced: {r}"
+        print("  删除后另一端又继续聊过（更新时间更新）→ 以较新续聊为准，四端保留并恢复可见 ✓")
+
+        # --- 3) manual sync mode: daemon never auto-syncs, but explicit sync works ---
+        d_manual = SyncDaemon(engine, {"sync_mode": "manual", "auto_daemon": True, "sync_interval_sec": 10})
+        assert d_manual._auto_enabled() is False
+        d_auto = SyncDaemon(engine, {"sync_mode": "auto", "auto_daemon": True, "sync_interval_sec": 10})
+        assert d_auto._auto_enabled() is True
+        d_off = SyncDaemon(engine, {"sync_mode": "auto", "auto_daemon": False, "sync_interval_sec": 10})
+        assert d_off._auto_enabled() is False
+        rep4 = d_manual.sync_now("手动同步信息", force_full=True, runtime={k: {"running": False} for k in profiles})
+        assert not rep4["errors"], rep4["errors"]
+        print("  同步方式默认手动：守护不自动触发（auto/manual 开关判定正确），手动调用可正常全量同步 ✓")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="wbms_synthetic_"))
     old_localappdata = os.environ.get("LOCALAPPDATA")
@@ -726,6 +1023,9 @@ def main():
         test_jsonl_merge_unit()
         profiles, meta = build_fixture(tmp)
         test_four_way_sync(tmp, profiles, meta)
+        test_account_vault()
+        test_ai_home_isolation()
+        test_deletion_propagation_and_manual_mode()
         print("\nALL SYNTHETIC TESTS PASSED")
     finally:
         if old_localappdata is None:

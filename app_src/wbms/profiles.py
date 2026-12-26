@@ -255,20 +255,137 @@ def legacy_auth_file_path(p: InstanceProfile) -> str:
 
 
 def v2_auth_file_path(p: InstanceProfile) -> str:
-    """Since 5.13.x: auth file lives inside each instance's configDir/auth/<authId>.info."""
+    """Since 5.13.x (CN): auth file lives inside each instance's configDir/auth/<authId>.info."""
     return os.path.join(p.config_dir, "auth", f"{p.auth_id}.info")
 
 
+def isolated_home_dir(p: InstanceProfile) -> Optional[str]:
+    """AI 5.12.x keeps its credential at the shared per-user path
+    `<home>/AppData/Local/CodeBuddyExtension/Data/Public/auth/<authId>.info`
+    (resolved from os.homedir()), so two AI instances would always share one account.
+    The AI clone therefore runs with its own isolated home directory (USERPROFILE/HOME),
+    giving it an independent credential file while keeping its data dir unchanged."""
+    if p.brand == "ai" and p.is_clone:
+        return os.path.join(p.config_dir, "home")
+    return None
+
+
+def _ai_global_auth_file(auth_id: str) -> str:
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth", f"{auth_id}.info")
+
+
+def _clone_home_auth_file(home: str, auth_id: str) -> str:
+    return os.path.join(home, "AppData", "Local", "CodeBuddyExtension", "Data", "Public", "auth", f"{auth_id}.info")
+
+
+def clone_auth_target_path(p: InstanceProfile) -> str:
+    """Where a clone's credential must be written so that its client actually reads it."""
+    home = isolated_home_dir(p)
+    if home:
+        return _clone_home_auth_file(home, p.auth_id)
+    return v2_auth_file_path(p)
+
+
+def clone_auth_settled(p: InstanceProfile) -> bool:
+    """True if the clone already has its own login state (credential, logout marker, or
+    was seeded before), meaning its account is independent from the same-brand original."""
+    t = clone_auth_target_path(p)
+    if os.path.isfile(t) or os.path.isfile(t + ".logged-out"):
+        return True
+    if p.brand == "cn" and os.path.isfile(v2_auth_file_path(p) + ".migrated"):
+        return True
+    home = isolated_home_dir(p)
+    if home and os.path.isfile(os.path.join(home, ".wbms-home-ready")):
+        return True
+    return False
+
+
+def ensure_clone_home(p: InstanceProfile) -> Optional[str]:
+    """Prepare the AI clone's isolated home: its own AppData, plus junctions for the shared
+    user folders (WorkBuddy workspace root, Downloads, Desktop, ...) so behaviour and files
+    stay identical to the original."""
+    home = isolated_home_dir(p)
+    if not home:
+        return None
+    os.makedirs(os.path.join(home, "AppData", "Local"), exist_ok=True)
+    os.makedirs(os.path.join(home, "AppData", "Roaming"), exist_ok=True)
+    real_home = os.path.expanduser("~")
+    for name in ("WorkBuddy", "WorkBuddy AI", "Downloads", "Desktop", "Documents", "Pictures", "Videos", "Music"):
+        src = os.path.join(real_home, name)
+        dst = os.path.join(home, name)
+        if os.path.isdir(src) and not os.path.exists(dst):
+            try:
+                import _winapi
+
+                _winapi.CreateJunction(src, dst)
+            except Exception:
+                pass
+    return home
+
+
 def auth_file_path(p: InstanceProfile) -> str:
-    """Active auth file path for profile: v2 per-config path if present, else legacy global."""
+    """The credential file the installed client actually reads/writes for this instance.
+
+    - CN 5.13.x: per-config `<configDir>/auth/<authId>.info` (falls back to the legacy global
+      path only for older builds that have neither the file nor a migration marker).
+    - AI 5.12.x: global `<home>/AppData/Local/CodeBuddyExtension/Data/Public/auth/<authId>.info`
+      (the AI clone's home is isolated, so its path is per-instance in practice).
+    """
+    if p.brand == "ai":
+        home = isolated_home_dir(p)
+        if home:
+            return _clone_home_auth_file(home, p.auth_id)
+        return _ai_global_auth_file(p.auth_id)
     v2 = v2_auth_file_path(p)
     if os.path.isfile(v2) or os.path.isfile(v2 + ".logged-out") or os.path.isfile(v2 + ".migrated"):
         return v2
     return legacy_auth_file_path(p)
 
 
+_UID_CACHE: dict[str, tuple[float, int, str]] = {}
+
+
+def _uid_from_auth_file(af: str) -> Optional[str]:
+    """Read account.uid from a 5.13.x `.info` credential JSON (cached by mtime/size)."""
+    try:
+        st = os.stat(af)
+    except OSError:
+        return None
+    cached = _UID_CACHE.get(af)
+    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        return cached[2] or None
+    uid = ""
+    try:
+        with open(af, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            acc = data.get("account")
+            if isinstance(acc, dict):
+                uid = str(acc.get("uid") or "").strip()
+    except Exception:
+        uid = ""
+    _UID_CACHE[af] = (st.st_mtime, st.st_size, uid)
+    return uid or None
+
+
 def get_uid(p: InstanceProfile) -> Optional[str]:
-    """Current account uid for profile from account snapshot, else sessions table majority."""
+    """Current account uid for profile.
+
+    Order of truth (per-instance, so two same-brand instances may differ):
+      1. its own credential file (`<configDir>/auth/<authId>.info`) — authoritative;
+         a `.logged-out` marker means "not logged in" (returns None);
+      2. `storage/skeleton/account-snapshot.json`;
+      3. majority of the sessions table (legacy / synthetic data).
+    """
+    v2 = v2_auth_file_path(p)
+    af = auth_file_path(p)
+    if os.path.isfile(af + ".logged-out") or os.path.isfile(v2 + ".logged-out"):
+        return None
+    if os.path.isfile(af) and os.path.getsize(af) > 0:
+        uid = _uid_from_auth_file(af)
+        if uid:
+            return uid
     snap = os.path.join(p.config_dir, "storage", "skeleton", "account-snapshot.json")
     try:
         if os.path.isfile(snap):
@@ -365,9 +482,16 @@ def load_user_config() -> dict:
         "cross_brand_identity": False, # also sync SOUL/USER.md across brands if enabled
         "auto_daemon": True,
         "sync_interval_sec": 20,
+        # "manual" (default): sync only when the user clicks the sync button / CLI --sync-now
+        #   (or explicitly launches/prepares an instance). "auto": periodic + on process events.
+        "sync_mode": "manual",
         "repair_missing_cwd": True,
         "auto_start_windows": False,
         "install_clones": True,
+        # "independent": each instance keeps its own login account (original stays on the old
+        # account when a clone logs into a new one); accounts are saved in the account vault.
+        # "follow": legacy behaviour — newest credential is mirrored to the same-brand original.
+        "auth_mode": "independent",
     }
     try:
         if cfg_path.is_file():

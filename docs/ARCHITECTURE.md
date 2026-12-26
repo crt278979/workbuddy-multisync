@@ -93,15 +93,26 @@ WORKBUDDY_DEEPLINK_SCHEMES=workbuddy2        # 防止分身抢占 workbuddy:// �
 - 仅跨品牌时改写；同品牌保持不变。
 - **镜像保护**：目标已有合法模型且参考行来自另一品牌但不比目标新 → 保留目标模型与窗口（避免镜像副本把原账号模型改掉）。
 
-### 3.4 登录态与用户配置（`auth_cfg.py`）
+### 3.4 登录态、账号独立与账号库（`auth_cfg.py` / `accounts.py`）
 
-- `keyblob`：克隆必须与同品牌原版 SHA-256 一致（`.info` 由编译进 Electron 的固定 `protectorKey` 包裹用户密钥后存于 `keyblob`），仅在克隆未运行时替换。
-- 登录凭证路径三处：
-  - 5.13.x：`<configDir>/auth/<authId>.info`（CN `workbuddy-desktop.info`，AI `workbuddy-desktop-ai.info`），带 `.migrated` 标记；
-  - 旧版（≤5.12）：`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\<authId>.info`；
-  - `sync_auth_pair` 在三处现存文件间按最新 mtime 双向同步；任一路径存在 `.logged-out` 则跳过。
-- 设备标识：`device-id`、`device-id.machine`、`login-device-nonce`。
-- 用户配置：`settings.json` 深度合并（`enabledPlugins` 取并集且以源状态为准）、`models.json`/`mcp.json`/`mcp-approvals.json`/`user-state.json`、`app/app-config.json`、`app/session/Local State`、Cookies（SQLite backup）、`local_storage/*.info` 补缺、`storage/skeleton/account-snapshot.json`。
+**两代客户端凭证存储位置不同（实测）：**
+
+| 版本 | 实际读取/写入的凭证路径 | 实例间是否天然独立 |
+|---|---|---|
+| CN 5.13.x | `<configDir>/auth/<authId>.info`（`resolveDaemonAuthFilePath` 基于 `WORKBUDDY_CONFIG_DIR`） | 是（每个 configDir 一份） |
+| CN ≤5.12 / 迁移前 | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\<authId>.info`（一次性迁移到 v2，`.migrated` 标记） | 否（全局共享） |
+| AI 5.12.x | `<homedir>/AppData/Local/CodeBuddyExtension/Data/Public/auth/<authId>.info`（`FilePathServiceImpl.basePath = os.homedir()/AppData/Local/CodeBuddyExtension`） | 否（全局共享） |
+
+- `.info` 是明文 JSON：`account`（当前账号 uid/uin/email、加密昵称）、`auth`（加密的 access/refresh token、过期时间、sessionState）、`accounts`/`allAccounts`（历史账号资料）。加密字段用 `keyblob` 包裹的设备密钥解密，`keyblob` 与账号无关，切换账号无需更换。
+- **账号独立**（`auth_mode = "independent"`，默认）：`sync_auth_pair` 不再在实例间镜像凭证（旧行为保留为 `auth_mode="follow"`）。
+  - CN：5.13.x 本身就是每实例一份 `.info`。
+  - AI：给国际分身注入独立 `USERPROFILE`/`HOME`（`<cloneConfigDir>\home`，由 `profiles.ensure_clone_home` 创建），并把 `WorkBuddy`、`WorkBuddy AI`、`Downloads`、`Desktop`、`Documents` 等真实用户目录以 NTFS junction 链回，使分身读到 `<cloneHome>\AppData\Local\CodeBuddyExtension\Data\Public\auth\<authId>.info`，而原版继续读真实用户目录下的全局凭证 → 两者可同时登录不同账号；工作目录与文件位置不变。
+  - `profiles.auth_file_path(p)` 统一返回"该实例客户端实际读写的凭证路径"；`get_uid` 优先解析该文件里的 `account.uid`（存在 `.logged-out` 视为未登录），其次账号快照、数据库多数派。
+- **初始化/修复环境**：仅当分身从未有过登录态（`clone_auth_settled` 为假：无凭证、无 `.logged-out`、无迁移/播种标记）时，才从同品牌原版复制 keyblob、设备标识、凭证与账号快照作为起点；已登录过或已登出的分身保持自己的账号、keyblob 与快照。
+- **账号库**（`accounts.py`，`%LOCALAPPDATA%\WorkBuddyMultiSync\accounts\<brand>\<uid>\`）：`auth.info`（凭证副本）、`account-snapshot.json`、`meta.json`（uid、昵称、uin/email 提示、时间戳、SHA-256、最近应用记录）。`capture_all` 在每次同步与守护轮询（5 秒）时自动收录新账号/刷新 token；`apply_account` 要求实例已关闭（GUI 会先温和关闭并重启），写前备份当前凭证，写入凭证与账号快照，清除 `.logged-out` / 旧 observation 文件，CN 额外补 `.migrated` 标记防止回迁旧全局凭证。
+- `keyblob`：克隆首次播种时与同品牌原版 SHA-256 对齐；已有独立账号后保留自己的 keyblob（不同则仅提示，不覆盖）。
+- 设备标识：`device-id`、`device-id.machine`、`login-device-nonce`（仅首次播种）。
+- 用户配置：`settings.json` 深度合并（`enabledPlugins` 取并集且以源状态为准）、`models.json`/`mcp.json`/`mcp-approvals.json`/`user-state.json`、`app/app-config.json`、`app/session/Local State`、Cookies（SQLite backup）、`local_storage/*.info` 补缺、`storage/skeleton/account-snapshot.json`（仅首次播种；之后由账号库切换负责）。
 - 身份与记忆：`user-<uid>-personal/{SOUL,IDENTITY,USER,BOOTSTRAP}.md`、`memory/<uid>_memory.md`。
 
 ### 3.5 Skills 同步
@@ -115,7 +126,12 @@ WORKBUDDY_DEEPLINK_SCHEMES=workbuddy2        # 防止分身抢占 workbuddy:// �
 - `audit_profile`（只读，基于快照）：检查 `cwd_missing`、`transcript_missing`、`transcript_invalid`、`stale_copies`、`uid_mismatch`、`space_orphan`。
 - `repair_profile`：先备份 → 修复 `cwd` / `user_id` / `space_id` → 从其他实例或副本重建正文镜像与 `.acp-session.json` → 对损坏文件 `_salvage_valid_lines` 打捞合法行 → 事务更新 DB → `quick_check`。
 
-### 3.7 守护、启动器与界面
+### 3.7 删除同步（墓碑传播）与手动同步模式
+
+- **墓碑传播**：`_sync_sessions_inner` 先收集所有实例中 `deleted_at IS NOT NULL` 的行，按 `sid` 取最大 `deleted_at`；若该删除时间 ≥ 所有活跃副本的 `max(updated_at, last_activity_at)`，则把该 `sid` 从活跃目录移除，并对作用域内仍为活跃的实例执行 `UPDATE sessions SET deleted_at=? WHERE id=? AND deleted_at IS NULL`（写前整库备份；目标正在运行且该会话处于活跃状态时延后）。若删除后另一端又继续聊过（活跃副本更新），则不删除，已有删除行会在正常同步中被恢复可见。
+- **手动同步**：`config["sync_mode"]` 默认 `"manual"`。`SyncDaemon._auto_enabled()` 仅在 `sync_mode=="auto"` 且 `auto_daemon` 为真时为真；手动模式下守护只轮询进程/刷新状态/收录账号，不触发定时或事件同步；GUI 的「立即同步信息」、`--sync-now`、启动前同步、初始化/修复环境仍为显式同步入口。手动模式下关闭实例、退出管家都不再自动同步。
+
+### 3.8 守护、启动器与界面
 
 - `daemon.SyncDaemon`：5 秒轮询进程列表；检测到某实例启动/退出事件立即同步；平时按 `sync_interval_sec`（默认 20 秒）做增量；`sync_now` 线程安全。
 - `launcher.launch_with_sync`：同步 → 初始化克隆（首次）→ 以注入环境变量启动分身 → 可选等待窗口就绪；`close_profile` 先 `CloseMainWindow`，再 `taskkill /T`，兜底 `/T /F`；退出后回写同步。
@@ -139,7 +155,9 @@ WORKBUDDY_DEEPLINK_SCHEMES=workbuddy2        # 防止分身抢占 workbuddy:// �
 | `sync_skills` | `true` | 同步 Skills |
 | `sync_user_config` | `true` | 同品牌同步用户配置与身份文件 |
 | `cross_brand_identity` | `false` | 是否跨品牌同步 SOUL/USER.md 等 |
-| `auto_daemon` | `true` | 打开界面时自动启动守护 |
-| `sync_interval_sec` | `20` | 定时增量同步间隔（秒） |
+| `auto_daemon` | `true` | 守护轮询进程/刷新状态/收录账号 |
+| `sync_mode` | `"manual"` | `"manual"`：仅点「立即同步信息」/ CLI / 启动前同步；`"auto"`：定时 + 进程事件触发 |
+| `auth_mode` | `"independent"` | 各实例账号独立；`"follow"` 为旧版同品牌凭证镜像（仅 CN 有效） |
+| `sync_interval_sec` | `20` | 自动模式下定时增量同步间隔（秒） |
 | `repair_missing_cwd` | `true` | 自动映射缺失的 `cwd` |
 | `auto_start_windows` | `false` | 开机自启托盘守护 |

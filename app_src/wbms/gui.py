@@ -11,6 +11,7 @@ import webbrowser
 from typing import Optional
 
 from . import APP_DISPLAY_NAME, __version__
+from .accounts import AccountError, apply_account, capture_profile, current_identity, list_accounts, usage_map
 from .auth_cfg import inspect_auth_status
 from .cdp import reload_profile_window
 from .daemon import SyncDaemon
@@ -116,6 +117,7 @@ class App:
 
         self._build_style()
         self._build_ui()
+        self._update_mode_pill()
         self._start_tray()
         self.daemon.start()
         self.root.after(120, self._pump)
@@ -237,7 +239,7 @@ class App:
         tk.Label(title_box, text=APP_DISPLAY_NAME, bg=BG, fg=TEXT, font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w", pady=(4, 0))
         tk.Label(
             title_box,
-            text="四端会话互通 · 登录态免重登保留 · 防损坏安全同步 · 跨账号无损接手续聊 · Skills 校验备份",
+            text="四端会话互通 · 各实例账号独立可切换 · 防损坏安全同步 · 跨账号无损接手续聊 · Skills 校验备份",
             bg=BG,
             fg=MUTED,
             font=("Microsoft YaHei UI", 9),
@@ -257,7 +259,7 @@ class App:
         self.pill_label.pack(side="top", anchor="e", pady=(8, 8))
         btns = tk.Frame(right, bg=BG)
         btns.pack(side="top", anchor="e")
-        self._mk_btn(btns, "立即全量同步", self.on_sync_now, "primary").pack(side="left", padx=(0, 8))
+        self._mk_btn(btns, "立即同步信息", self.on_sync_now, "primary").pack(side="left", padx=(0, 8))
         self._mk_btn(btns, "刷新分身窗口", self.on_refresh_windows, "normal").pack(side="left", padx=(0, 8))
         self._mk_btn(btns, "打开备份目录", self.on_open_backups, "normal").pack(side="left")
 
@@ -285,7 +287,7 @@ class App:
         self.var_cross = tk.BooleanVar(value=bool(self.config.get("cross_brand", True)))
         self.var_skills = tk.BooleanVar(value=bool(self.config.get("sync_skills", True)))
         self.var_cfg = tk.BooleanVar(value=bool(self.config.get("sync_user_config", True)))
-        self.var_daemon = tk.BooleanVar(value=bool(self.config.get("auto_daemon", True)))
+        self.var_auto_sync = tk.BooleanVar(value=str(self.config.get("sync_mode", "manual")) == "auto")
         self.var_cwd = tk.BooleanVar(value=bool(self.config.get("repair_missing_cwd", True)))
         self.var_autostart = tk.BooleanVar(value=bool(self.config.get("auto_start_windows", False)))
         self.var_interval = tk.IntVar(value=int(self.config.get("sync_interval_sec", 20)))
@@ -312,9 +314,9 @@ class App:
             return cb
 
         mk_check("四端互通（国内 ↔ 国际共享会话）", self.var_cross, "开启后 4 个实例（国内原版/国内分身/国际原版/国际分身）共享全部会话，跨账号自动映射模型").pack(side="left", padx=(0, 12))
-        mk_check("自动同步自定义 Skills", self.var_skills, "4 端 skills/ 目录按最新版本合并分发，SHA-256 校验，修改前自动备份").pack(side="left", padx=(0, 12))
+        mk_check("自动同步（不勾选 = 手动点按钮同步）", self.var_auto_sync, "勾选：按间隔定时同步 + 检测到实例启动/退出自动同步；不勾选（默认）：只在点顶部「立即同步信息」时同步——同账号、不同账号、是否同时运行都可以手动同步").pack(side="left", padx=(0, 12))
+        mk_check("同步自定义 Skills", self.var_skills, "4 端 skills/ 目录按最新版本合并分发，SHA-256 校验，修改前自动备份").pack(side="left", padx=(0, 12))
         mk_check("同步同品牌用户配置/身份文件", self.var_cfg, "settings.json、mcp.json、SOUL.md/USER.md、全局记忆等同品牌同步").pack(side="left", padx=(0, 12))
-        mk_check("后台自动同步守护", self.var_daemon, "检测到任意实例启动/退出自动同步，并按间隔定时增量同步").pack(side="left", padx=(0, 12))
         mk_check("自动修复缺失工作目录", self.var_cwd, "原工作目录被删除时（会导致 4011 静默打不开），自动映射到空间目录或恢复目录").pack(side="left", padx=(0, 12))
 
         tk.Label(inner, text="间隔", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(6, 2))
@@ -439,13 +441,14 @@ class App:
             "3. 项目目录键不匹配：客户端按 compress(realpath(cwd)) 和原始 cwd 两个候选键找 <会话ID>.jsonl（只把 / \\ : 换成 -，盘符大小写与空格保留）。放错目录或 cwd 指向的文件夹已被删除（4011 SESSION_CWD_UNAVAILABLE 会被前端静默忽略，表现为点进去没反应），都会打不开。\n"
             "4. 按“整行文本”去重 + 全局按时间拼接：官方迁移/修复代码按行字符串去重，同一记录 id 的更新版本会被重复保留；两条分叉按时间交错拼接后 parentId 链断裂成兄弟分支，客户端 walkBranch 只走得通一条分支——另一半任务进度在模型上下文里直接丢失（失忆），还会触发 11149 工具记录重复 / 11148 工具调用对不上 / 10009 消息记录不合法。\n"
             "5. 在客户端运行/生成中覆盖 JSONL：客户端分页按字节偏移读取，覆盖或改写正在读取的文件会抛 corrupt JSONL / paged record is not an object，直接触发 HISTORY_LOAD_FAILED → 4010“会话记录损坏”；正在生成的会话被合并还会截断进行中的 function_call。\n"
-            "6. 登录态失效：凭证加密存放在 %LOCALAPPDATA%\\CodeBuddyExtension\\Data\\Public\\auth\\<authId>.info，密钥由 <configDir>\\keyblob 包裹。新目录缺少原版 keyblob 时会自动生成新密钥，解不开原登录态 → 显示为新号；在分身里重新登录会用新密钥覆盖共享 .info，把原版也顶掉线。\n\n"
+            "6. 登录态失效：凭证存放在 <configDir>\\auth\\<authId>.info（旧版在 %LOCALAPPDATA%\\CodeBuddyExtension\\Data\\Public\\auth\\<authId>.info），密钥由 <configDir>\\keyblob 包裹。新目录缺少原版 keyblob 时会自动生成新密钥，解不开原登录态 → 显示为新号；旧式同步工具还会把分身的 .info 复制给原版，导致在分身登录新账号时把原版也顶到新账号。\n\n"
             "【本工具如何做到安全无损】\n"
             "• 分身：使用客户端原生多实例环境变量（WORKBUDDY_CONFIG_DIR / CODEBUDDY_CONFIG_DIR / WORKBUDDY_USER_DATA_DIR / WORKBUDDY_INSTANCE_NUMBER=2 / 独立深链 scheme），不修改任何原版文件、不复制庞大安装目录，与原版并行运行且不抢占 workbuddy:// 登录回调。\n"
-            "• 登录保留：国内分身复制国内原版的 keyblob、device-id、login-device-nonce 与配置；国际分身复制国际原版的。共享同品牌 .info 凭证文件（客户端自带文件监视器会在 token 刷新时自动同步），账号、头像、历史归属、用户配置完全保留。注意：不要在任何一端点“退出登录”，否则会同时登出同品牌所有实例；如需重新登录，在原版登录即可。\n"
+            "• 账号独立 + 账号库：5.13.x 的登录凭证按实例存放（<configDir>\\auth\\<authId>.info），本工具不再在实例间互相同步凭证——在分身退出并登录新账号只影响该分身，原版保持原账号。首次初始化分身时会复制原版当前账号作为起点；之后任何实例登录过的账号都会自动收录到账号库（%LOCALAPPDATA%\\WorkBuddyMultiSync\\accounts\\<品牌>\\<uid>\\，保存凭证、账号快照与昵称/UID 元数据）。点卡片上的「切换账号…」选择已保存账号，即可把该实例切到那个账号并直接启动，无需重新登录；切换前会先备份当前账号与凭证。\n"
             "• 防损坏：JSONL 以 conversationRequestId 轮次为整体合并、按记录 id 去重择优、把全部分支重建成一条严格单链（tip 回溯 100% 可达）、重写 plans 路径、强制校验重复 id/工具调用配对/父链完整，校验不过绝不落盘；写入一律临时文件+原子替换；正在生成/刚写入的会话自动跳过延后；跨进程互斥锁防止并发同步；每次写库/覆盖 JSONL/改技能前自动备份（SQLite backup API 一致性快照）。\n"
             "• 四端互通 + 无损续聊：会话正文、子代理/工具结果目录、plans、tasks（Todo 进度）、artifact-index、changes-index/detail、blobs、file-history 一并同步；跨账号按目标模型目录自动映射模型并修正 context_window（同 ID 可用则原样保留，例如 hy4flash-free、kimi-k3.2-flash 两端通用）。所有实例共享同一台电脑的真实工作目录，任务产物原地保留。\n"
-            "• 续聊小贴士：同一会话同一时间只在一个实例里“发消息”（同时查看没问题）；若在另一个实例续聊时遇到 4013“该会话正被其他 WorkBuddy 实例占用”，先关闭原实例中该会话页或退出原实例后再发送即可（客户端写锁机制，属正常保护）。\n\n"
+            "• 续聊小贴士：同一会话同一时间只在一个实例里“发消息”（同时查看没问题）；若在另一个实例续聊时遇到 4013“该会话正被其他 WorkBuddy 实例占用”，先关闭原实例中该会话页或退出原实例后再发送即可（客户端写锁机制，属正常保护）。\n"
+            "• 同步方式（默认手动）：点顶部「立即同步信息」即对四个实例做一次全量同步——四个实例无论是同一账号还是不同账号、是否同时运行都可以手动同步；需要时可勾选「自动同步」恢复定时/事件触发。任意一端在客户端里删除会话后，下次同步会把该删除同步到其他实例（以删除时间为准；若删除后另一端又继续聊过，则以较新的续聊为准，不会被误删）。正在生成中的会话会延后并在下次同步时补齐。\n\n"
             "【备份与恢复】\n"
             "备份目录：%LOCALAPPDATA%\\WorkBuddyMultiSync\\backups\\ （db/ 每次写库前的整库快照，jsonl/ 覆盖前的正文备份，skills/ 修改前的技能目录备份，repairs/ 修复前备份）。恢复时先关闭对应 WorkBuddy 实例，再把备份文件复制回对应目录即可。\n"
         )
@@ -503,6 +506,8 @@ class App:
         if p.is_clone:
             btns["prepare"] = self._mk_btn(btn_row, "初始化/修复环境", lambda k=p.key: self.on_prepare_clone(k), "normal", small=True)
             btns["prepare"].pack(side="left", padx=(0, 6))
+            btns["switch"] = self._mk_btn(btn_row, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
+            btns["switch"].pack(side="left", padx=(0, 6))
             btns["launch"] = self._mk_btn(btn_row, "启动分身（先同步）", lambda k=p.key: self.on_launch_clone(k), "primary", small=True)
             btns["launch"].pack(side="left", padx=(0, 6))
             btns["close"] = self._mk_btn(btn_row, "关闭分身", lambda k=p.key: self.on_close_clone(k), "danger", small=True)
@@ -510,6 +515,8 @@ class App:
         else:
             btns["launch"] = self._mk_btn(btn_row, "同步后打开原版", lambda k=p.key: self.on_launch_clone(k), "normal", small=True)
             btns["launch"].pack(side="left", padx=(0, 6))
+            btns["switch"] = self._mk_btn(btn_row, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
+            btns["switch"].pack(side="left", padx=(0, 6))
             btns["close"] = self._mk_btn(btn_row, "关闭原版", lambda k=p.key: self.on_close_clone(k), "ghost", small=True)
             btns["close"].pack(side="left")
         return {
@@ -572,31 +579,53 @@ class App:
                 card["status"].configure(text=f"● 运行中 ({len(info.get('pids') or [])})", bg="#0f2a1b", fg="#4ade80")
             else:
                 card["status"].configure(text="○ 未运行", bg="#262c3a", fg=MUTED)
-            # account & auth
-            uid = info.get("uid") or get_uid(p)
-            nick = info.get("nickname") or get_nickname(p)
+            # account & auth (per-instance independent account; see wbms.accounts)
+            ci = current_identity(p)
+            uid = ci.get("uid") or info.get("uid") or get_uid(p)
+            nick = ci.get("nickname") or info.get("nickname") or get_nickname(p)
             orig = self.profiles.get(f"{p.brand}-main") if p.is_clone else None
-            auth = inspect_auth_status(p, orig)
-            if p.is_clone:
-                kb_ok = auth.get("keyblob_matches_original")
-                if kb_ok is True:
-                    auth_txt, auth_color = "登录态：已与原版共享（keyblob 校验一致 ✓ 免重复登录）", "#4ade80"
-                elif kb_ok is False:
-                    auth_txt, auth_color = "登录态：keyblob 与原版不一致 ⚠ 请点「初始化/修复环境」", AMBER
+            orig_uid = get_uid(orig) if orig else None
+            auth_mode = str(self.config.get("auth_mode", "independent"))
+            if auth_mode == "follow":
+                auth = inspect_auth_status(p, orig)
+                if p.is_clone:
+                    kb_ok = auth.get("keyblob_matches_original")
+                    if kb_ok is True:
+                        auth_txt, auth_color = "登录态：跟随原版（keyblob 校验一致 ✓ 免重复登录）", "#4ade80"
+                    elif kb_ok is False:
+                        auth_txt, auth_color = "登录态：keyblob 与原版不一致 ⚠ 请点「初始化/修复环境」", AMBER
+                    else:
+                        auth_txt, auth_color = ("登录态：keyblob 已就绪" if auth["keyblob_exists"] else "登录态：尚未初始化（点「初始化/修复环境」）"), MUTED if not auth["keyblob_exists"] else "#93c5fd"
                 else:
-                    auth_txt, auth_color = ("登录态：keyblob 已就绪" if auth["keyblob_exists"] else "登录态：尚未初始化（点「初始化/修复环境」）"), MUTED if not auth["keyblob_exists"] else "#93c5fd"
+                    auth_txt, auth_color = (
+                        ("登录态：凭证文件就绪（与分身自动同步）" if auth["auth_info_exists"] else "登录态：未检测到凭证文件（请先登录一次原版）"),
+                        "#93c5fd" if auth["auth_info_exists"] else AMBER,
+                    )
+                if auth.get("logout_marker"):
+                    auth_txt = "⚠ 检测到登出标记 .logged-out（请重新登录原版）"
+                    auth_color = AMBER
             else:
-                auth_txt, auth_color = (
-                    ("登录态：凭证文件就绪（与分身自动同步）" if auth["auth_info_exists"] else "登录态：未检测到凭证文件（请先登录一次原版）"),
-                    "#93c5fd" if auth["auth_info_exists"] else AMBER,
-                )
-            if auth.get("logout_marker"):
-                auth_txt = "⚠ 检测到登出标记 .logged-out（所有同品牌实例均已登出，请重新登录原版）"
-                auth_color = AMBER
+                if ci.get("logged_out"):
+                    auth_txt = "⚠ 已退出登录：点「切换账号…」选已保存账号，或直接在该实例登录新账号"
+                    auth_color = AMBER
+                elif ci.get("has_auth"):
+                    if p.is_clone:
+                        same = bool(uid and orig_uid and uid == orig_uid)
+                        auth_txt = "登录态：独立账号（与原版互不影响 ✓）" + ("｜与原版同号" if same else "")
+                    else:
+                        auth_txt = "登录态：凭证就绪（账号独立，不会被分身登录覆盖 ✓）"
+                    auth_color = "#4ade80"
+                elif p.is_clone:
+                    auth_txt, auth_color = "登录态：尚未初始化（点「初始化/修复环境」）", AMBER
+                else:
+                    auth_txt, auth_color = "登录态：未检测到凭证文件（请先登录一次原版）", AMBER
             if uid:
-                card["acct"].configure(text=f"账号：{nick or '已登录'}   UID {uid[:8]}…" + ("（与原版同号）" if p.is_clone and uid else ""))
+                tag = ""
+                if p.is_clone:
+                    tag = "（与原版同号）" if (orig_uid and uid == orig_uid) else "（独立账号）"
+                card["acct"].configure(text=f"账号：{nick or '已登录'}   UID {uid[:8]}…{tag}")
             else:
-                card["acct"].configure(text="账号：未读取到（首次启动或未登录）")
+                card["acct"].configure(text="账号：未读取到（未登录）")
             card["auth"].configure(text=auth_txt, fg=auth_color)
             # counts
             sess_cnt = "-"
@@ -685,6 +714,18 @@ class App:
                 return k
         return "ai-main"
 
+    def _auto_sync_enabled(self) -> bool:
+        return str(self.config.get("sync_mode", "manual")) == "auto" and bool(self.config.get("auto_daemon", True))
+
+    def _update_mode_pill(self):
+        try:
+            if self._auto_sync_enabled():
+                self.pill_label.configure(text="● 自动同步中", bg="#0f2a1b", fg="#4ade80")
+            else:
+                self.pill_label.configure(text="● 手动同步模式 · 点「立即同步信息」", bg="#2b2410", fg="#fbbf24")
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ options
     def on_options_changed(self):
         try:
@@ -697,7 +738,8 @@ class App:
                 "cross_brand": bool(self.var_cross.get()),
                 "sync_skills": bool(self.var_skills.get()),
                 "sync_user_config": bool(self.var_cfg.get()),
-                "auto_daemon": bool(self.var_daemon.get()),
+                "auto_daemon": True,
+                "sync_mode": "auto" if bool(self.var_auto_sync.get()) else "manual",
                 "repair_missing_cwd": bool(self.var_cwd.get()),
                 "auto_start_windows": bool(self.var_autostart.get()),
                 "sync_interval_sec": iv,
@@ -707,7 +749,8 @@ class App:
         self.daemon.config = self.config
         self.engine.config = self.config
         self._apply_autostart()
-        self._log("INFO", "同步选项已保存")
+        self._update_mode_pill()
+        self._log("INFO", f"同步选项已保存（同步方式：{'自动' if self._auto_sync_enabled() else '手动（点「立即同步信息」）'}）")
 
     def _apply_autostart(self):
         try:
@@ -730,12 +773,20 @@ class App:
     # ------------------------------------------------------------------ actions
     def on_sync_now(self):
         def job():
-            rep = self.daemon.sync_now("手动全量同步", force_full=True)
-            self.log_q.put(("OK" if not rep.get("errors") else "ERROR", f"全量同步完成：写入 {rep.get('sessions', {}).get('sessions_written', 0)} 项次，延后活跃 {rep.get('sessions', {}).get('deferred_active', 0)}，Skills 更新 {rep.get('skills', {}).get('skills_updated', 0)}"))
+            rep = self.daemon.sync_now("手动同步信息", force_full=True)
+            s = rep.get("sessions", {}) or {}
+            sk = rep.get("skills", {}) or {}
+            self.log_q.put(
+                (
+                    "OK" if not rep.get("errors") else "ERROR",
+                    f"同步信息完成：写入 {s.get('sessions_written', 0)} 项次，删除同步 {s.get('deleted', 0)} 项次，"
+                    f"延后活跃 {s.get('deferred_active', 0)}，Skills 更新 {sk.get('skills_updated', 0)}",
+                )
+            )
             self.ui_q.put(("refresh_cards", None))
             self.ui_q.put(("refresh_sessions", None))
 
-        self._run_bg(job, "开始手动全量同步…")
+        self._run_bg(job, "开始手动同步信息（四端全量，同账号/不同账号通用）…")
 
     def on_refresh_windows(self):
         def job():
@@ -793,10 +844,158 @@ class App:
         def job():
             ok = close_profile(self.engine, key, log=lambda lv, m: self.log_q.put((lv, m)))
             if ok:
-                self.daemon.sync_now(f"{self.profiles[key].label}退出后回写同步", force_full=False)
+                if self._auto_sync_enabled():
+                    self.daemon.sync_now(f"{self.profiles[key].label}退出后回写同步", force_full=False)
+                else:
+                    self.log_q.put(("INFO", "手动同步模式：关闭后不自动同步；需要时点顶部「立即同步信息」"))
             self.ui_q.put(("refresh_cards", None))
 
         self._run_bg(job)
+
+    # ------------------------------------------------------------------ accounts
+    def on_switch_account(self, key: str):
+        """Account vault dialog: pick which saved account this instance should be logged into."""
+        tk = self.tk
+        p = self.profiles[key]
+        # make sure the account currently in use is saved before offering the list
+        try:
+            capture_profile(p, backup_root=self.engine.backups_root, reason="ui-open", log=lambda lv, m: self.log_q.put((lv, m)))
+        except Exception:
+            pass
+        accounts = list_accounts(p.brand)
+        ident = current_identity(p)
+        usage = usage_map(self.profiles)
+
+        win = tk.Toplevel(self.root)
+        win.title(f"切换账号 · {p.label}")
+        win.configure(bg=BG)
+        win.geometry("760x500")
+        win.minsize(660, 440)
+        win.transient(self.root)
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        tk.Label(win, text=f"{p.label} · 选择要登录的账号", bg=BG, fg=TEXT, font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
+        if ident.get("uid") and not ident.get("logged_out"):
+            cur_txt = f"当前账号：{ident.get('nickname') or '已登录'}（UID {str(ident.get('uid'))[:8]}…）"
+        else:
+            cur_txt = "当前账号：未登录"
+        tk.Label(win, text=cur_txt, bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=16)
+        tk.Label(
+            win,
+            text="账号库：%LOCALAPPDATA%\\WorkBuddyMultiSync\\accounts\\<品牌>\\<uid>\\ ｜ 任意实例登录过的新账号会自动收录到这里，切换无需重新登录",
+            bg=BG,
+            fg=MUTED,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w", padx=16, pady=(2, 8))
+
+        body = tk.Frame(win, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        body.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        lb = tk.Listbox(
+            body,
+            bg=PANEL,
+            fg=TEXT,
+            selectbackground="#243a63",
+            selectforeground=TEXT,
+            activestyle="none",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=("Microsoft YaHei UI", 10),
+            height=10,
+        )
+        lb.pack(side="left", fill="both", expand=True, padx=8, pady=8)
+        sb = self.ttk.Scrollbar(body, orient="vertical", command=lb.yview)
+        sb.pack(side="right", fill="y")
+        lb.configure(yscrollcommand=sb.set)
+
+        uids: list[str] = []
+        default_idx = None
+        for m in accounts:
+            uid = m.get("uid") or ""
+            if not uid:
+                continue
+            nick = m.get("nickname") or "(未命名账号)"
+            hint = m.get("uin") or m.get("email") or ""
+            used = "、".join(self.profiles[k].label for k in usage.get(uid, []))
+            used_txt = f"使用中：{used}" if used else "未使用"
+            is_cur = uid == ident.get("uid") and not ident.get("logged_out")
+            mark = "●" if is_cur else "○"
+            upd = time.strftime("%m-%d %H:%M", time.localtime(int(m.get("updated_at") or 0) / 1000))
+            line = f" {mark}  {nick}    UID {uid[:8]}…    {used_txt}"
+            if hint:
+                line += f"    {hint}"
+            line += f"    更新 {upd}"
+            lb.insert("end", line)
+            if is_cur:
+                default_idx = len(uids)
+            uids.append(uid)
+        if default_idx is not None:
+            lb.selection_set(default_idx)
+            lb.activate(default_idx)
+        elif uids:
+            lb.selection_set(0)
+        else:
+            lb.insert("end", "  （账号库为空：请先在任一实例登录一次账号，登录后会自动收录）")
+
+        info_lbl = tk.Label(win, text="", bg=BG, fg=AMBER, font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=720)
+        info_lbl.pack(fill="x", padx=16)
+
+        def selected_uid():
+            sel = lb.curselection()
+            if not sel or not uids or sel[0] >= len(uids):
+                return None
+            return uids[sel[0]]
+
+        def do_apply(launch_after: bool):
+            uid = selected_uid()
+            if not uid:
+                info_lbl.configure(text="请先在列表中选择一个账号")
+                return
+            meta = next((m for m in accounts if m.get("uid") == uid), {})
+            label = meta.get("nickname") or uid[:8]
+            win.destroy()
+            self._run_bg(lambda: self._switch_account_job(key, uid, launch_after), f"正在把 {p.label} 切换到账号「{label}」…")
+
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=16, pady=(0, 14))
+        self._mk_btn(bar, "切换并启动该实例", lambda: do_apply(True), "primary").pack(side="left", padx=(0, 8))
+        self._mk_btn(bar, "仅切换（不启动）", lambda: do_apply(False), "normal").pack(side="left", padx=(0, 8))
+        self._mk_btn(bar, "取消", win.destroy, "ghost").pack(side="right")
+        tk.Label(bar, text="运行中会先自动关闭该实例再切换；切换前自动备份当前凭证", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=8)
+
+    def _switch_account_job(self, key: str, uid: str, launch_after: bool):
+        p = self.profiles[key]
+
+        def cb(lv, m):
+            self.log_q.put((lv, m))
+
+        rt = self.daemon.get_runtime(force_poll=True)
+        was_running = bool(rt.get(key, {}).get("running"))
+        if was_running:
+            self.log_q.put(("INFO", f"{p.label} 正在运行，先关闭以切换账号…"))
+            ok = close_profile(self.engine, key, log=cb)
+            if not ok:
+                self.log_q.put(("ERROR", f"{p.label} 未能关闭，已取消切换账号"))
+                return
+            time.sleep(1.0)
+        try:
+            res = apply_account(p, uid, backup_root=self.engine.backups_root, log=cb)
+        except AccountError as e:
+            self.log_q.put(("ERROR", f"切换账号失败: {e}"))
+            self.ui_q.put(("refresh_cards", None))
+            return
+        self.ui_q.put(("refresh_cards", None))
+        label = res.get("nickname") or uid[:8]
+        if launch_after:
+            if was_running:
+                time.sleep(1.0)
+            launch_with_sync(self.engine, key, log=cb, config=self.config)
+            self.log_q.put(("OK", f"{p.label} 已使用账号「{label}」启动"))
+        else:
+            self.log_q.put(("OK", f"{p.label} 已切换账号为「{label}」，点「启动分身」即可进入"))
+        self.ui_q.put(("refresh_cards", None))
 
     def on_audit(self):
         def job():
@@ -979,10 +1178,11 @@ class App:
             self.daemon.stop()
         except Exception:
             pass
-        try:
-            self.daemon.sync_now("退出前最终同步", force_full=False)
-        except Exception:
-            pass
+        if self._auto_sync_enabled():
+            try:
+                self.daemon.sync_now("退出前最终同步", force_full=False)
+            except Exception:
+                pass
         try:
             if self.tray_icon:
                 self.tray_icon.stop()

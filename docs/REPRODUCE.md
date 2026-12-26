@@ -136,12 +136,23 @@ python app_src\main.py                 # 打开管理界面（首次会自动启
 
 ```powershell
 python app_src\main.py --prepare-clones   # 只初始化/修复两个分身环境
-python app_src\main.py --sync-now         # 全量同步一次并打印报告 JSON
+python app_src\main.py --sync-now         # 手动全量同步一次并打印报告 JSON（含 deleted 删除同步计数）
+python app_src\main.py --accounts         # 查看账号库（各账号昵称、UID、正在使用的实例）
+python app_src\main.py --switch-account ai-clone <UID>   # 把某实例切换到账号库里的账号（运行中会先关闭）
 python app_src\main.py --launch cn        # 同步 → 启动国内分身 → 托盘常驻守护
 python app_src\main.py --launch ai        # 同步 → 启动国际分身 → 托盘常驻守护
 python app_src\main.py --tray-only        # 只启动托盘守护（开机自启用）
 python app_src\main.py --refresh-clone cn # 通过调试端口刷新运行中的分身窗口
 ```
+
+### 4.0 账号独立、账号库与手动同步（v1.1.0）
+
+- **默认手动同步**：`config.json` 中 `sync_mode` 默认 `"manual"`——打开管家后不会自动同步，点顶部「立即同步信息」才做四端全量同步（同账号/不同账号、是否同时运行都可以）；勾选「自动同步」则恢复定时（20 秒）+ 启动/退出事件触发。
+- **删除同步**：在任意一端客户端删除会话，点「立即同步信息」后其余实例同步软删除；若删除后另一端又继续聊过（更新时间更新），则以较新续聊为准、不会误删。
+- **切换账号**：卡片上点「切换账号…」→ 选择账号库中的账号 →「切换并启动该实例」。命令行等价：`--accounts` 查 UID，`--switch-account <profile> <UID>`。账号库路径 `%LOCALAPPDATA%\WorkBuddyMultiSync\accounts\<品牌>\<uid>\`（`auth.info`、`account-snapshot.json`、`meta.json`）。
+- **从备份/快照导入账号**：`python tools\import_account.py --brand ai --auth <workbuddy-desktop-ai.info> --nickname <昵称>`。
+- **国际版（AI 5.12.x）独立 home**：国际分身以 `USERPROFILE=<clone>\home` 启动（`ensure_clone_home` 创建 `WorkBuddy`、`WorkBuddy AI`、`Downloads`、`Desktop`、`Documents` 等 junction），凭证位于 `<clone>\home\AppData\Local\CodeBuddyExtension\Data\Public\auth\`，原版继续使用真实用户目录下的全局凭证 → 两者可同时登录不同账号。
+- **验证隔离是否生效**：`python app_src\main.py --accounts` 查看「使用中」列表；或看分身日志 `Restored auth session from file, userId:` 是否为目标账号 uid。
 
 ### 4.1 真实分身端到端测试（会真实启动/关闭分身）
 

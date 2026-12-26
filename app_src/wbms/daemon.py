@@ -1,12 +1,13 @@
 """Background sync daemon: process start/exit detection + periodic safe sync."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Callable, Optional
 
 from .paths import list_workbuddy_processes, norm_cmp
-from .profiles import profiles_with_runtime
+from .profiles import get_nickname, get_uid, profiles_with_runtime
 
 LogFn = Callable[[str, str], None]
 StatusFn = Callable[[dict], None]
@@ -106,9 +107,21 @@ class SyncDaemon:
         procs = list_workbuddy_processes()
         self._proc_cache = procs
         rt = runtime_from_processes(self.engine.profiles, procs)
+        for k, p in self.engine.profiles.items():
+            info = rt.setdefault(k, {"running": False, "pids": []})
+            info["uid"] = get_uid(p)
+            info["nickname"] = get_nickname(p)
+            info["db_exists"] = os.path.isfile(p.db_path)
+            info["exe_exists"] = os.path.isfile(p.exe_path)
         self._runtime = rt
-        for k, info in rt.items():
-            info["uid"] = self._runtime.get(k, {}).get("uid")
+        # Auto-capture every account seen in any instance into the account vault, so a new
+        # login is saved within one poll interval and can be re-applied from the manager.
+        try:
+            from .accounts import capture_all
+
+            capture_all(self.engine.profiles, backup_root=getattr(self.engine, "backups_root", None), log=self.on_log)
+        except Exception:
+            pass
         self._last_proc_poll = time.time()
         self._emit_status()
 
@@ -149,6 +162,14 @@ class SyncDaemon:
         except Exception:
             pass
 
+    def _auto_enabled(self) -> bool:
+        """Auto sync (periodic + process events) only when sync_mode=auto and daemon enabled.
+
+        Default is manual: the daemon still polls processes, captures accounts into the vault
+        and updates the UI, but sync runs only when the user clicks the sync button (or CLI).
+        """
+        return str(self.config.get("sync_mode", "manual")) == "auto" and bool(self.config.get("auto_daemon", True))
+
     def _loop(self) -> None:
         # Initial poll
         try:
@@ -157,6 +178,7 @@ class SyncDaemon:
             pass
         while not self._stop.is_set():
             now = time.time()
+            auto = self._auto_enabled()
             # 1. Poll running instances & detect transitions
             if now - self._last_proc_poll >= self.proc_poll_interval:
                 try:
@@ -167,20 +189,23 @@ class SyncDaemon:
                         if was is not None and was != cur:
                             label = self.engine.profiles[k].label
                             ev = "启动" if cur else "退出"
-                            self.on_log("INFO", f"检测到 {label} {ev}，自动触发同步…")
-                            self._pending = (f"{label}{ev}自动同步", False)
+                            if auto:
+                                self.on_log("INFO", f"检测到 {label} {ev}，自动触发同步…")
+                                self._pending = (f"{label}{ev}自动同步", False)
                         self._prev_running[k] = cur
                 except Exception:
                     pass
-            # 2. Run pending or periodic sync
+            # 2. Run pending or periodic sync (auto mode only)
             do_sync = False
             reason = "定时同步"
             force = False
-            if self._pending is not None:
+            if self._pending is not None and auto:
                 reason, force = self._pending
                 self._pending = None
                 do_sync = True
-            elif self.config.get("auto_daemon", True) and (now - self._last_sync_ts) >= max(8, int(self.config.get("sync_interval_sec", 20))):
+            elif self._pending is not None:
+                self._pending = None  # manual mode: drop pending auto triggers
+            elif auto and (now - self._last_sync_ts) >= max(8, int(self.config.get("sync_interval_sec", 20))):
                 do_sync = True
                 reason = "定时增量同步"
             if do_sync and not self._busy:

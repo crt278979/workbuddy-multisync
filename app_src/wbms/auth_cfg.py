@@ -21,8 +21,17 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from .paths import atomic_write_bytes, sha256_bytes, sha256_file
-from .profiles import InstanceProfile, auth_file_path, get_uid, legacy_auth_file_path, v2_auth_file_path
+from .paths import atomic_write_bytes, atomic_write_text, sha256_bytes, sha256_file
+from .profiles import (
+    InstanceProfile,
+    auth_file_path,
+    clone_auth_settled,
+    clone_auth_target_path,
+    get_uid,
+    isolated_home_dir,
+    legacy_auth_file_path,
+    v2_auth_file_path,
+)
 
 LogFn = Callable[[str, str], None]
 
@@ -96,10 +105,28 @@ def ensure_clone_auth_and_config(
     cfg_src = original.config_dir
     os.makedirs(cfg_dst, exist_ok=True)
 
-    # 1. keyblob — must be identical to brand original, only replaced when clone not running
+    # Has this clone ever settled its own login state? (credential file, logout marker, or
+    # migration marker). If yes, its account is independent from the original: never overwrite
+    # its credentials / keyblob / device identity / account snapshot.
+    clone_settled = clone_auth_settled(clone)
+    res["independent"] = clone_settled
+    if clone_settled:
+        log("INFO", f"{clone.label}: 已有独立登录态/账号，保留其凭证、keyblob 与账号快照（不与原版互相覆盖）")
+
+    # 1. keyblob — only seed a fresh clone; an instance with its own login keeps its own key
     src_kb = os.path.join(cfg_src, "keyblob")
     dst_kb = os.path.join(cfg_dst, "keyblob")
-    if os.path.isfile(src_kb):
+    if clone_settled:
+        if os.path.isfile(src_kb) and not os.path.isfile(dst_kb):
+            with open(src_kb, "rb") as f:
+                atomic_write_bytes(dst_kb, f.read())
+            res["actions"].append("分身缺少 keyblob，已从同品牌原版补齐")
+            log("OK", f"{clone.label}: 已补齐 keyblob（SHA-256 校验一致）")
+        elif os.path.isfile(src_kb) and os.path.isfile(dst_kb):
+            with contextlib.suppress(OSError):
+                if sha256_file(dst_kb) != sha256_file(src_kb):
+                    log("INFO", f"{clone.label}: 使用独立账号，保留自己的 keyblob（与原版不同，互不影响）")
+    elif os.path.isfile(src_kb):
         src_hash = sha256_file(src_kb)
         need_kb = True
         if os.path.isfile(dst_kb):
@@ -133,26 +160,28 @@ def ensure_clone_auth_and_config(
         res["warnings"].append(msg)
         log("WARN", msg)
 
-    # 2. Device identity files (same-brand clone shares device identity to avoid refresh-token device mismatch)
+    # 2. Device identity files (seed a fresh clone only; an independent account keeps its own)
     for fname in ("device-id", "device-id.machine", "login-device-nonce"):
         s = os.path.join(cfg_src, fname)
         d = os.path.join(cfg_dst, fname)
-        if not clone_running and os.path.isfile(s):
+        if not clone_settled and not clone_running and os.path.isfile(s):
             try:
                 if _safe_copy_atomic(s, d, backup_root, "device"):
                     res["actions"].append(f"已同步设备标识 {fname}")
             except Exception as e:
                 res["warnings"].append(f"{fname} 同步失败: {e}")
 
-    # 2.5 Auth credential file for 5.13.x layout (<configDir>/auth/<authId>.info)
-    auth_res = _sync_clone_auth_file(clone, original, backup_root, clone_running, log)
+    # 2.5 Auth credential file (5.13.x layout) — seed a fresh clone only
+    auth_res = {"action": None, "warning": None}
+    if not clone_settled:
+        auth_res = _sync_clone_auth_file(clone, original, backup_root, clone_running, log)
     if auth_res.get("action"):
         res["actions"].append(auth_res["action"])
     if auth_res.get("warning"):
         res["warnings"].append(auth_res["warning"])
 
-    # 3. app-config.json (locale) and Local State (for Chromium cookie decryption) — not running only
-    if not clone_running:
+    # 3. app-config.json (locale) and Local State (for Chromium cookie decryption) — fresh clone only
+    if not clone_running and not clone_settled:
         for rel in (
             os.path.join("app", "app-config.json"),
             os.path.join("app", "session", "Local State"),
@@ -290,13 +319,14 @@ def _migrated_marker_bytes() -> bytes:
 
 
 def _pick_orig_auth_source(original: InstanceProfile) -> Optional[str]:
-    """Best available auth file from same-brand original: v2 per-config first, then legacy global."""
-    v2 = v2_auth_file_path(original)
-    legacy = legacy_auth_file_path(original)
-    if os.path.isfile(v2) and os.path.getsize(v2) > 0:
-        return v2
-    if os.path.isfile(legacy) and os.path.getsize(legacy) > 0:
-        return legacy
+    """Best available credential file of the same-brand original (the path its client uses)."""
+    af = auth_file_path(original)
+    if os.path.isfile(af) and os.path.getsize(af) > 0:
+        return af
+    if original.brand == "cn":
+        legacy = legacy_auth_file_path(original)
+        if os.path.isfile(legacy) and os.path.getsize(legacy) > 0:
+            return legacy
     return None
 
 
@@ -307,9 +337,14 @@ def _sync_clone_auth_file(
     clone_running: bool,
     log: LogFn = _noop_log,
 ) -> dict:
-    """Copy same-brand original's auth credential into clone's v2 auth path when missing/newer."""
+    """Copy same-brand original's credential into the clone's own auth path when missing/newer.
+
+    Destination is what the clone's client actually reads:
+      - CN 5.13.x: <cloneConfigDir>/auth/<authId>.info
+      - AI 5.12.x: <cloneHome>/AppData/Local/CodeBuddyExtension/Data/Public/auth/<authId>.info
+    """
     out = {"action": None, "warning": None}
-    dst = v2_auth_file_path(clone)
+    dst = clone_auth_target_path(clone)
     src = _pick_orig_auth_source(original)
     if not src:
         return out
@@ -334,14 +369,23 @@ def _sync_clone_auth_file(
             _backup_file(dst, backup_root, "auth")
         with open(src, "rb") as f:
             data = f.read()
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
         atomic_write_bytes(dst, data)
-        marker = dst + ".migrated"
-        if not os.path.isfile(marker):
+        if clone.brand == "cn":
+            marker = dst + ".migrated"
+            if not os.path.isfile(marker):
+                with contextlib.suppress(OSError):
+                    atomic_write_bytes(marker, _migrated_marker_bytes())
+        home = isolated_home_dir(clone)
+        if home:
             with contextlib.suppress(OSError):
-                atomic_write_bytes(marker, _migrated_marker_bytes())
+                atomic_write_text(
+                    os.path.join(home, ".wbms-home-ready"),
+                    json.dumps({"seededAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()), "authId": clone.auth_id}),
+                )
         ok = os.path.isfile(dst) and sha256_file(dst) == sha256_bytes(data)
         if ok:
-            out["action"] = f"已绑定 5.13.x 登录凭证（{os.path.basename(dst)}，与原版同一账号 token，SHA-256 校验一致）"
+            out["action"] = f"已绑定登录凭证（{os.path.basename(dst)}，与原版同一账号 token，SHA-256 校验一致）"
             log("OK", f"{clone.label}: 已绑定登录凭证 {os.path.basename(dst)}，分身与原版同账号免登录")
         else:
             out["warning"] = f"登录凭证复制后校验失败: {dst}"
@@ -351,18 +395,26 @@ def _sync_clone_auth_file(
     return out
 
 
-def sync_auth_pair(profiles: dict, backup_root: Path, log: LogFn = _noop_log) -> list[str]:
-    """Bidirectional token sync for same-brand original <-> clone across v2 & legacy auth files.
+def sync_auth_pair(profiles: dict, backup_root: Path, log: LogFn = _noop_log, mode: str = "independent") -> list[str]:
+    """Credential sync between same-brand original and clone.
 
-    5.13.x stores auth per configDir (auth/<authId>.info) while 5.11.x used one global file.
-    Both layouts share identical filename basename => identical codec resourceId => same keyblob
-    decrypts all copies. Newest mtime wins (token refresh propagates; never copies logout markers).
+    mode="independent" (default): NO-OP. Each instance keeps its own login account; logging
+    into a new account in a clone must never move the original to that account. Accounts are
+    stored in the account vault (`wbms.accounts`) instead.
+
+    mode="follow" (legacy): bidirectional token sync across the v2 per-config auth files (and
+    the legacy global file if its directory exists), newest mtime wins.
     """
+    if str(mode or "independent") != "follow":
+        return []
     actions = []
     for brand in ("cn", "ai"):
         orig = profiles.get(f"{brand}-main")
         clone = profiles.get(f"{brand}-clone")
         if not orig or not clone:
+            continue
+        if brand == "ai":
+            # AI 5.12.x reads one shared per-user credential; mirroring v2 files has no effect.
             continue
         if not os.path.isdir(orig.config_dir) or not os.path.isdir(clone.config_dir):
             continue
