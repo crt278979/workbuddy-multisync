@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "workbuddy-multisync"
+version = "1.0.0"
+description = "WorkBuddy 分身同步管家：为国内版 WorkBuddy 与国际版 WorkBuddy AI 提供带图标的分身、四端会话互通、登录态保留、Skills 同步与跨账号无损接手续聊"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "crt278979" },
+    { name = "WorkBuddy AI" },
+]
+keywords = ["workbuddy", "workbuddy-ai", "multi-instance", "sync", "windows", "tkinter"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.10", "pystray>=0.19.5", "Pillow>=10.0"]
+
+[project.urls]
+Homepage = "https://github.com/crt278979/workbuddy-multisync"
+Issues = "https://github.com/crt278979/workbuddy-multisync/issues"
+
+[tool.setuptools]
+package-dir = { "" = "app_src" }
+
+[tool.setuptools.packages.find]
+where = ["app_src"]
+include = ["wbms*"]

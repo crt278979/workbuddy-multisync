@@ -1,0 +1,192 @@
+"""Background sync daemon: process start/exit detection + periodic safe sync."""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable, Optional
+
+from .paths import list_workbuddy_processes, norm_cmp
+from .profiles import profiles_with_runtime
+
+LogFn = Callable[[str, str], None]
+StatusFn = Callable[[dict], None]
+
+
+def _noop_log(level: str, msg: str) -> None:
+    pass
+
+
+def _noop_status(status: dict) -> None:
+    pass
+
+
+def runtime_from_processes(profiles: dict, procs: list[dict]) -> dict:
+    """Build runtime dict {key: {running, pids}} from one process snapshot."""
+    out = {}
+    known_uds = {k: norm_cmp(p.user_data_dir) for k, p in profiles.items()}
+    for k, p in profiles.items():
+        pids = []
+        for pr in procs:
+            ud = pr.get("user_data_dir")
+            if ud and norm_cmp(ud) == known_uds[k]:
+                pids.append(pr["pid"])
+        if not pids and not p.is_clone:
+            # Original main process might not expose --user-data-dir in its own cmdline
+            # before children spawn; attribute unattributed processes by exe path.
+            claimed_uds = set()
+            for pr in procs:
+                ud = pr.get("user_data_dir")
+                if ud:
+                    claimed_uds.add(norm_cmp(ud))
+            for pr in procs:
+                ud = pr.get("user_data_dir")
+                if ud is None and norm_cmp(pr.get("exe") or "") == norm_cmp(p.exe_path):
+                    pids.append(pr["pid"])
+        out[k] = {"running": bool(pids), "pids": sorted(set(int(x) for x in pids))}
+    return out
+
+
+class SyncDaemon:
+    def __init__(
+        self,
+        engine,
+        config: dict,
+        on_log: Optional[LogFn] = None,
+        on_status: Optional[StatusFn] = None,
+        proc_poll_interval: float = 5.0,
+    ):
+        self.engine = engine
+        self.config = config
+        self.on_log = on_log or _noop_log
+        self.on_status = on_status or _noop_status
+        self.proc_poll_interval = proc_poll_interval
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._sync_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._pending: Optional[tuple[str, bool]] = None
+        self._last_sync_ts = 0.0
+        self._last_proc_poll = 0.0
+        self._prev_running: dict[str, bool] = {}
+        self._proc_cache: list[dict] = []
+        self._runtime: dict = {}
+        self._busy = False
+        self.status: dict = {
+            "daemon_running": True,
+            "last_sync_at": None,
+            "last_report": None,
+            "runtime": {},
+            "busy": False,
+            "trigger": None,
+        }
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="wbms-daemon", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout=8)
+
+    def trigger(self, reason: str, force_full: bool = False) -> None:
+        self._pending = (reason, force_full)
+        self._wake.set()
+
+    def get_runtime(self, force_poll: bool = False) -> dict:
+        if force_poll or not self._runtime:
+            self._poll_processes()
+        return self._runtime
+
+    def _poll_processes(self) -> None:
+        procs = list_workbuddy_processes()
+        self._proc_cache = procs
+        rt = runtime_from_processes(self.engine.profiles, procs)
+        self._runtime = rt
+        for k, info in rt.items():
+            info["uid"] = self._runtime.get(k, {}).get("uid")
+        self._last_proc_poll = time.time()
+        self._emit_status()
+
+    def sync_now(self, reason: str = "手动同步", force_full: bool = False, runtime: Optional[dict] = None) -> dict:
+        """Thread-safe synchronous sync (also callable directly from GUI worker threads)."""
+        with self._sync_lock:
+            self._busy = True
+            self.status["busy"] = True
+            self.status["trigger"] = reason
+            self._emit_status()
+            try:
+                if runtime is None:
+                    runtime = self.get_runtime(force_poll=True)
+                    # Ensure uid/nickname fields are present
+                    rt_full = profiles_with_runtime(self.engine.profiles)
+                    for k, v in rt_full.items():
+                        if k in runtime:
+                            runtime[k].update({kk: vv for kk, vv in v.items() if kk not in ("running", "pids")})
+                        else:
+                            runtime[k] = v
+                rep = self.engine.sync_all(reason=reason, force_full=force_full, runtime=runtime)
+                self._last_sync_ts = time.time()
+                self.status["last_sync_at"] = time.strftime("%H:%M:%S", time.localtime(self._last_sync_ts))
+                self.status["last_report"] = rep
+                return rep
+            except Exception as e:
+                self.on_log("ERROR", f"同步失败: {e}")
+                return {"errors": [str(e)], "sessions": {}, "skills": {}, "duration_ms": 0}
+            finally:
+                self._busy = False
+                self.status["busy"] = False
+                self._emit_status()
+
+    def _emit_status(self) -> None:
+        self.status["runtime"] = self._runtime
+        try:
+            self.on_status(dict(self.status))
+        except Exception:
+            pass
+
+    def _loop(self) -> None:
+        # Initial poll
+        try:
+            self._poll_processes()
+        except Exception:
+            pass
+        while not self._stop.is_set():
+            now = time.time()
+            # 1. Poll running instances & detect transitions
+            if now - self._last_proc_poll >= self.proc_poll_interval:
+                try:
+                    self._poll_processes()
+                    for k, info in self._runtime.items():
+                        was = self._prev_running.get(k)
+                        cur = bool(info.get("running"))
+                        if was is not None and was != cur:
+                            label = self.engine.profiles[k].label
+                            ev = "启动" if cur else "退出"
+                            self.on_log("INFO", f"检测到 {label} {ev}，自动触发同步…")
+                            self._pending = (f"{label}{ev}自动同步", False)
+                        self._prev_running[k] = cur
+                except Exception:
+                    pass
+            # 2. Run pending or periodic sync
+            do_sync = False
+            reason = "定时同步"
+            force = False
+            if self._pending is not None:
+                reason, force = self._pending
+                self._pending = None
+                do_sync = True
+            elif self.config.get("auto_daemon", True) and (now - self._last_sync_ts) >= max(8, int(self.config.get("sync_interval_sec", 20))):
+                do_sync = True
+                reason = "定时增量同步"
+            if do_sync and not self._busy:
+                self._wake.clear()
+                try:
+                    self.sync_now(reason=reason, force_full=force, runtime=None)
+                except Exception as e:
+                    self.on_log("ERROR", f"守护同步异常: {e}")
+            self._wake.wait(timeout=1.0)

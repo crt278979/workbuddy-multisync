@@ -1,0 +1,6 @@
+# Runtime: standard library only (tkinter is bundled with the official python.org Windows installer).
+# Build / packaging (install into an isolated folder, see docs/REPRODUCE.md):
+#   python -m pip install --target .build-deps -r requirements.txt
+pyinstaller>=6.10
+pystray>=0.19.5
+Pillow>=10.0

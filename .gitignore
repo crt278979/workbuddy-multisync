@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Build / packaging artifacts (reproducible from tools/build_exe.py)
+.build-deps/
+.build-venv/
+build/
+dist/
+*.spec
+
+# Local extracts of WorkBuddy's proprietary app.asar (research only, never redistribute)
+.research/
+
+# Local AI-assistant workspace memory
+.workbuddy-ai/
+
+# Local test artifacts (may contain personal data)
+tests/e2e_report.json
+tests/gui_screenshot.png
+tests/_*.txt
+tests/_*.png
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

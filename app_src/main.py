@@ -1,0 +1,166 @@
+"""WorkBuddy 分身同步管家 - entry point (GUI / --launch / --sync-now / --verify)."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import sys
+import time
+
+# Ensure package import works both from source and PyInstaller bundle
+_here = os.path.dirname(os.path.abspath(__file__))
+if _here not in sys.path:
+    sys.path.insert(0, _here)
+
+from wbms import APP_DISPLAY_NAME, __version__
+
+
+def _dpi_aware():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _acquire_guard_mutex(name: str):
+    """Return handle if this is the first guard instance, else None."""
+    k32 = ctypes.windll.kernel32
+    h = k32.CreateMutexW(None, False, name)
+    if not h:
+        return None
+    if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        k32.CloseHandle(h)
+        return None
+    return h
+
+
+def cmd_sync_now() -> int:
+    from wbms.sync_engine import SyncEngine
+
+    engine = SyncEngine()
+    rep = engine.sync_all(reason="命令行全量同步", force_full=True)
+    print(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
+    return 0 if not rep.get("errors") else 1
+
+
+def cmd_verify() -> int:
+    from wbms.health import audit_profile
+    from wbms.sync_engine import SyncEngine
+
+    engine = SyncEngine()
+    total = 0
+    for k, p in engine.profiles.items():
+        aud = audit_profile(engine, p)
+        total += len(aud.get("issues") or [])
+        print(f"[{p.label}] db_ok={aud['db_ok']} sessions={aud['sessions_total']} healthy={aud['healthy']} issues={len(aud.get('issues') or [])} summary={aud.get('summary')}")
+        for iss in aud.get("issues") or []:
+            print(f"   - {str(iss.get('title'))[:32]} | {iss['codes']} | {str(iss.get('detail'))[:160]}")
+    return 0 if total == 0 else 2
+
+
+def cmd_prepare_clones() -> int:
+    from wbms.sync_engine import SyncEngine
+
+    engine = SyncEngine()
+    rt = {k: {"running": False} for k in engine.profiles}
+    for k in ("cn-clone", "ai-clone"):
+        engine.ensure_clone_ready(k, runtime=rt)
+        print(f"[OK] {engine.profiles[k].label} 环境已准备: {engine.profiles[k].config_dir}")
+    return 0
+
+
+def cmd_launch(brand: str) -> int:
+    from wbms.gui import run_tray_guard
+    from wbms.launcher import launch_with_sync, spawn_profile
+    from wbms.profiles import profiles_with_runtime
+    from wbms.sync_engine import SyncEngine
+
+    clone_key = f"{brand}-clone"
+    engine = SyncEngine()
+    guard_name = f"Local\\WBMS_Guard_{clone_key}"
+    guard_handle = _acquire_guard_mutex(guard_name)
+    if guard_handle is None:
+        # Guard already running: just ensure synced and make sure clone is running
+        engine.log("INFO", f"检测到已有 {engine.profiles[clone_key].label} 同步守护在运行，执行同步并检查进程")
+        rt = profiles_with_runtime(engine.profiles)
+        if not rt.get(clone_key, {}).get("running"):
+            engine.sync_all(reason="启动前同步(已有守护)", force_full=True, runtime=rt)
+            try:
+                spawn_profile(engine.profiles[clone_key])
+            except Exception as e:
+                engine.log("ERROR", f"启动失败: {e}")
+        else:
+            engine.sync_all(reason="手动同步(已有守护)", force_full=False, runtime=rt)
+        return 0
+
+    # First guard instance: pre-launch sync + launch clone, then tray guard loop
+    try:
+        res = launch_with_sync(engine, clone_key, log=lambda lv, m: None, config=engine.config)
+    except Exception as e:
+        engine.log("ERROR", f"启动 {clone_key} 失败: {e}")
+        return 1
+    run_tray_guard(engine, engine.config, clone_key=clone_key)
+    return 0
+
+
+def cmd_tray_only() -> int:
+    from wbms.gui import run_tray_guard
+    from wbms.sync_engine import SyncEngine
+
+    guard_handle = _acquire_guard_mutex("Local\\WBMS_Guard_manager")
+    if guard_handle is None:
+        return 0
+    engine = SyncEngine()
+    run_tray_guard(engine, engine.config, clone_key=None)
+    return 0
+
+
+def cmd_refresh_clone(brand: str) -> int:
+    from wbms.cdp import reload_profile_window
+    from wbms.launcher import CLONE_DEBUG_PORTS
+
+    key = f"{brand}-clone"
+    ok, msg = reload_profile_window(CLONE_DEBUG_PORTS[key])
+    print(("OK: " if ok else "FAIL: ") + msg)
+    return 0 if ok else 1
+
+
+def main(argv=None) -> int:
+    _dpi_aware()
+    ap = argparse.ArgumentParser(prog="WorkBuddyMultiSync", add_help=True)
+    ap.add_argument("--launch", choices=["cn", "ai"], help="启动对应分身（先同步，再启动，并常驻托盘同步守护）")
+    ap.add_argument("--sync-now", action="store_true", help="执行一次全量同步后退出")
+    ap.add_argument("--verify", action="store_true", help="对 4 个实例做只读体检并输出结果")
+    ap.add_argument("--prepare-clones", action="store_true", help="初始化/修复两个分身环境")
+    ap.add_argument("--tray-only", action="store_true", help="仅启动后台同步守护托盘（开机自启用）")
+    ap.add_argument("--refresh-clone", choices=["cn", "ai"], help="刷新运行中的分身窗口界面")
+    ap.add_argument("--version", action="store_true")
+    args = ap.parse_args(argv)
+    if args.version:
+        print(f"{APP_DISPLAY_NAME} v{__version__}")
+        return 0
+    if args.sync_now:
+        return cmd_sync_now()
+    if args.verify:
+        return cmd_verify()
+    if args.prepare_clones:
+        return cmd_prepare_clones()
+    if args.launch:
+        return cmd_launch(args.launch)
+    if args.refresh_clone:
+        return cmd_refresh_clone(args.refresh_clone)
+    if args.tray_only:
+        return cmd_tray_only()
+
+    from wbms.gui import App
+
+    App().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

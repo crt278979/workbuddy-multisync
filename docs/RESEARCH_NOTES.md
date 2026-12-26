@@ -1,0 +1,96 @@
+# 调研笔记（2026-12）
+
+> 本文记录实现前的调研结论与依据，便于后来者复核。所有对官方客户端的研究均为**只读**，仓库不包含官方源码。
+
+## 1. GitHub 高星参考项目
+
+调研时通过 shields.io 实查 star 数（数值为当时近似值）：
+
+| 项目 | Star | 做法 | 对本项目的启发 |
+|---|---|---|---|
+| [huiyadanli/RevokeMsgPatcher](https://github.com/huiyadanli/RevokeMsgPatcher) | ~40k | 定位并修改微信的互斥体/多实例检测（二进制补丁） | 先确认 WorkBuddy 是否**原生支持多实例**。实测它原生识别 `WORKBUDDY_CONFIG_DIR` 等环境变量，因此不需要也不应该 patch 原版 exe |
+| [sandboxie-plus/Sandboxie](https://github.com/sandboxie-plus/Sandboxie) | ~20k | 文件系统/注册表沙箱、快照与隔离 | 采用“一致性快照 + 隔离配置目录 + 写前备份 + 原子替换”的同步模型 |
+| [zetaloop/BetterWX](https://github.com/zetaloop/BetterWX) | ~1.4k | 多账号共存、数据目录隔离的工程化实现 | 独立数据目录、独立深链协议、独立实例号，避免与原版抢单实例锁与登录回调 |
+
+**结论**：WorkBuddy（Electron）原生提供了完整的实例隔离环境变量，采用环境变量注入 + 目录隔离是最稳、最安全、且不修改原版文件的方案。
+
+## 2. 客户端行为确认（由 app.asar 只读检索得到）
+
+### 2.1 实例隔离
+
+- `WORKBUDDY_CONFIG_DIR`、`CODEBUDDY_CONFIG_DIR`：配置目录（`workbuddy.db`、`projects/`、`skills/` 等）。
+- `WORKBUDDY_USER_DATA_DIR`：Chromium `userData` 目录（默认 `<configDir>/app`），`app.requestSingleInstanceLock()` 以它为键。
+- `WORKBUDDY_INSTANCE_NUMBER`：实例编号（窗口标题 `[2]`、深链后缀）。
+- `WORKBUDDY_DEEPLINK_SCHEMES`：实例可响应的深链协议（分身用 `workbuddy2` / `workbuddyai2`，避免截获原版的 `workbuddy://` 登录回调）。
+
+### 2.2 安装布局
+
+- 国际版：`D:\workbuddy-ai\WorkBuddyAI\versions\<ver>\WorkBuddyAI-app.exe`（进程名 `WorkBuddyAI-app.exe`）。
+- 国内版：5.11.x 为 `D:\workbuddy\WorkBuddy.exe`（进程名 `WorkBuddy.exe`）；5.13.2 自动更新后变为 `D:\workbuddy\versions\5.13.2\WorkBuddy-app.exe`（进程名 `WorkBuddy-app.exe`），根目录 `WorkBuddy.exe` 变为启动桩。
+- 因此 `profiles.py` 同时支持两种布局（`_pick_versioned_exe` 取最高版本），进程枚举同时包含四种进程名。
+
+### 2.3 登录凭证
+
+- 旧版（≤5.12）：`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\<authId>.info`（CN：`workbuddy-desktop.info`；AI：`workbuddy-desktop-ai.info`）。
+- 5.13.x：`<configDir>/auth/<authId>.info`，带 `.migrated` 标记与自动迁移逻辑。
+- `.info` 用编译进 Electron 的固定 `protectorKey` 包裹的用户密钥加密，该密钥存于 `<configDir>/keyblob` → 同品牌克隆必须持有与**原版一致**的 `keyblob`。
+- 登出标记：`<auth_file>.logged-out`。
+- 客户端有文件监视器，外部更新 `.info` 后会热加载新 token → 同步凭证文件即可让原版/分身共享同一登录态。
+
+### 2.4 数据库与可见性
+
+`workbuddy.db`（WAL 模式）关键表：`sessions`、`session_usage`、`spaces`、`local_skills`、`skill_sync_meta`。
+
+侧边栏可见条件：`user_id == 当前 uid`、`transport != 'cloud'`、`deleted_at IS NULL`、`project_id` / `buddy_snapshot_id` / `buddy_binding_json` 为空、非 quickask。
+
+官方安装/合并会话时会按白名单复制元数据列并强制目标 `userId`、`transport='local'`、`deletedAt=null`；合并时按较新的 `updated_at` 更新。
+
+### 2.5 对话正文（JSONL）
+
+- 路径：`projects/<compress(realpath(cwd)) 或 原始 cwd>/<sid>.jsonl`，同名子目录存子代理与工具结果，另有 `<sid>.acp-session.json`（`acpSessionId` 别名）与 `<sid>.file-rollback.ndjson`。
+- 记录类型：`message`（user/assistant）、`reasoning`、`function_call`、`function_call_result` 构成**单链 `parentId`**；`session-meta`、`ai-title`、`file-history-snapshot`、`acp-terminal-state`、`context-usage` 不在主链上。
+- 实测健康文件：从末尾 tip 沿 `parentId` 回溯可达 100% 的链节点（例：CN 46/46、AI 551/551）。
+- 轮次按 `providerData.conversationRequestId` 分组；真实用户消息需排除 `skipRun/isMeta/isCompactInternal/compactType/teammateMessage`。
+- 压缩（compact）后的会话会出现只有 `logicalParentId` 没有 `parentId` 的节点，校验器对这类文件只检查无环与前向链接。
+
+### 2.6 错误码
+
+| 错误码 | 含义 | 触发条件 |
+|---|---|---|
+| 4010 | `HISTORY_LOAD_FAILED` | 正文 JSONL 非法 / 快照问题 / 分叉导致链不完整 |
+| 4011 | `SESSION_CWD_UNAVAILABLE` | `sessions.cwd` 不存在（前端静默忽略 → 点不开） |
+| 4013 | `SESSION_WRITER_BUSY` | 同一会话被另一个实例占用写入 |
+| 11148 | 工具结果缺少对应调用 | `function_call_result` 的 `callId` 找不到 `function_call` |
+| 11149 | 工具调用重复 | 重复 `callId` |
+| 10009 | 消息非法 | 记录结构错误 |
+| 11136 | 无该模型权限 | 使用了当前账号不可用的模型 ID |
+
+### 2.7 模型目录
+
+- 位置：`storage/user-<uid>-personal/scoped/<hash>/wb-product-config.json` 的 `product-config-snapshot.data.models`；同目录若含 `conversation-list.json`/`home.json` 等则为主作用域（最完整）。
+- 实测规模：CN 57 → 65 个模型（自动更新后）、AI 42 个，同 ID 交集约 12 个；`hy4flash-free`、`kimi-k3.2-flash` 两端均可用（不同时间快照可能变化）。
+- `contextWindow.defaultLength` 决定会话的上下文窗口；跨账号续聊需同步修正 `context_window`。
+- 克隆刚建立时没有自己的 `product-config` 快照，需要借用同品牌原版的目录（见 `docs/ROOT_CAUSE.md` §3）。
+
+### 2.8 会话配套文件
+
+`tasks/<sid>/{1,2,...}.json`（Todo 列表）、`.acp-v2-plan-revision`、`plans/<sid>/`、`artifact-index/<sid>.json`、`changes-index/<urlencoded sid>.json`、`changes-detail/<encoded>/`、`blobs/`、`file-history/`、`user-display/<sid>.json`、`assistant-display/`。
+
+### 2.9 ACP 续聊实验（负结果，已保留脚本）
+
+思路：直接驱动随客户端分发的 `codebuddy-lite-wb.mjs`（`--serve --acp --port 0 --host 127.0.0.1 --auth none`，`ELECTRON_RUN_AS_NODE=1`）做 `session/load`，验证上下文回放。
+
+结果：
+
+- 正确入口是 `--serve --acp`（单独 `--acp` 会进入 `CliExecutor` 立即退出）；
+- 独立 CLI 会用 `resolveCustomAuthId` 生成带后缀的 authId，且纯 Node 环境没有 `electron.workbuddyStorage`，无法解密桌面凭证 → `session/load` 返回 `Authentication required`。
+
+结论：放弃独立 ACP 方案，改用**真实 Electron 分身 + 调试端口**验证登录态与界面（`tests/test_e2e_clone.py`）。脚本 `tests/acp_probe.py`、`tests/run_acp_smoke.py` 作为可复现的研究记录保留（其中的会话/路径改为自动探测或环境变量）。
+
+## 3. 其它工程结论
+
+- **中文路径/编码**：Windows 控制台默认 GBK，脚本内统一 `encoding="utf-8"`，子进程输出读取用 `errors="ignore"`。
+- **原子写**：同目录临时文件 + `os.replace`；SQLite 写用 `BEGIN IMMEDIATE`。
+- **命名互斥锁**：`Local\WorkBuddyMultiSync_SyncMutex` 防止 GUI 守护与命令行同时写。
+- **备份轮转**：DB 保留最近 20 次、技能保留最近 15 次。
+- **打包**：PyInstaller onefile windowed，依赖隔离在 `.build-deps`（`--paths`），产物约 19 MB；快捷方式通过 ctypes 调 `IShellLinkW`/`IPersistFile` 创建（PowerShell COM 在某些安全策略下会被拦截）。
