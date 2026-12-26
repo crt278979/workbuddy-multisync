@@ -62,11 +62,10 @@
 
 ### 方式 A：直接使用 Release 里的可执行文件（推荐）
 
-1. 打开本仓库的 **Releases** 页面，下载最新版 `WorkBuddy分身管家.exe`；
-2. 双击运行即可（首次启动会在 `%LOCALAPPDATA%\Programs\WorkBuddyMultiSync` 同目录读取 `assets` 图标；也可以直接执行 `python tools/install_release.py` 的等价安装步骤，见下文）；
+1. 打开本仓库的 **[Releases](https://github.com/crt278979/workbuddy-multisync/releases)** 页面，下载最新版 `WorkBuddy-MultiSync-v1.0.0.exe`（即源码构建产物 `WorkBuddy分身管家.exe`，单文件、已内嵌图标与 assets）；
+2. 双击运行即可（未签名，Windows SmartScreen 可能提示“未知发布者”，选择“仍要运行”）；
 3. 在界面中点击 **「初始化/修复环境」** 准备两个分身，再点 **「启动分身（先同步）」**。
-
-> Release 中的 exe 由 GitHub Actions / 本地 `tools/build_exe.py` 从本仓库源码构建，未签名，Windows SmartScreen 可能提示“未知发布者”，选择“仍要运行”即可。
+4. 想要带专属图标的桌面/开始菜单快捷方式，可执行 `python tools\install_release.py`（会把 exe 安装到 `%LOCALAPPDATA%\Programs\WorkBuddyMultiSync` 并创建 6 个快捷方式，见方式 C），或手动创建指向该 exe 的快捷方式并选用 `assets\` 下对应图标。
 
 ### 方式 B：从源码运行（需要 Python 3.10+，推荐 3.13）
 
