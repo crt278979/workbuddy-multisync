@@ -11,9 +11,12 @@ jobs:
     name: Self-contained synthetic tests (Windows, Python 3.13)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Run tests/test_synthetic.py
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: python tests/test_synthetic.py

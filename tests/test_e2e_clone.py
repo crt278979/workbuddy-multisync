@@ -12,6 +12,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app_src"))
+# Console-independent output (GitHub Actions runners default to cp1252)
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
 
 from wbms.cdp import evaluate_in_page, list_targets, reload_profile_window
 from wbms.daemon import runtime_from_processes

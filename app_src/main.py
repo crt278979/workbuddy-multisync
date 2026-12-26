@@ -131,6 +131,13 @@ def cmd_refresh_clone(brand: str) -> int:
 
 def main(argv=None) -> int:
     _dpi_aware()
+    # Never crash on a non-UTF-8 console (e.g. cp1252 runners); windowed exe has no stdout.
+    for _s in (sys.stdout, sys.stderr):
+        if _s is not None and hasattr(_s, "reconfigure"):
+            try:
+                _s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(prog="WorkBuddyMultiSync", add_help=True)
     ap.add_argument("--launch", choices=["cn", "ai"], help="启动对应分身（先同步，再启动，并常驻托盘同步守护）")
     ap.add_argument("--sync-now", action="store_true", help="执行一次全量同步后退出")
