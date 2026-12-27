@@ -1011,6 +1011,73 @@ def test_deletion_propagation_and_manual_mode():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_foreign_user_folder_and_incremental():
+    """Chats from another machine/user folder (empty cwd, foreign uid, transcript outside
+    projects_dir) must sync completely; subsequent runs must take the incremental fast path.
+    """
+    print("== 7. 他人电脑/用户文件夹聊天完整同步 + 增量缓存/增量备份 ==")
+    from wbms.backup_store import list_backups
+
+    tmp = Path(tempfile.mkdtemp(prefix="wbms_foreign_"))
+    try:
+        profiles, _meta = build_fixture(tmp)
+        cfg = {
+            "cross_brand": True, "sync_skills": False, "sync_user_config": False,
+            "cross_brand_identity": False, "auto_daemon": False, "sync_interval_sec": 20,
+            "repair_missing_cwd": True, "auth_mode": "independent", "incremental_sync": True,
+        }
+        engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
+        rt = {k: {"running": False} for k in profiles}
+        engine.ensure_clone_ready("cn-clone", runtime=rt)
+        engine.ensure_clone_ready("ai-clone", runtime=rt)
+
+        foreign_uid = "foreign-pc-account-xyz"
+        sid = "f0000000-0000-4000-8000-000000000001"
+        cn_cfg = Path(profiles["cn-main"].config_dir)
+        now = int(time.time() * 1000)
+        con = sqlite3.connect(profiles["cn-main"].db_path)
+        _insert_session(
+            con,
+            id=sid, cwd="", user_id=foreign_uid,
+            title="他人电脑用户文件夹下的聊天", status="completed",
+            created_at=now - 5000, updated_at=now - 1000, last_activity_at=now - 1000,
+            deleted_at=None, transport="local",
+        )
+        con.commit()
+        con.close()
+        # Transcript landed in a user folder outside projects_dir
+        udir = cn_cfg / "user-folder-chats"
+        udir.mkdir(parents=True, exist_ok=True)
+        text = build_transcript(sid, "", ["这是在他人在另一台电脑上用户文件夹里产生的聊天"])
+        (udir / f"{sid}.jsonl").write_text(text, encoding="utf-8")
+        assert engine._locate_session_transcripts(profiles["cn-main"], sid, "")[0]["main_path"].endswith(f"{sid}.jsonl")
+
+        rep1 = engine.sync_all(reason="foreign-first", force_full=True, runtime=rt)
+        assert not rep1["errors"], rep1["errors"]
+        for key, p in profiles.items():
+            c = sqlite3.connect(p.db_path)
+            row = c.execute("SELECT title, user_id, cwd FROM sessions WHERE id=?", (sid,)).fetchone()
+            c.close()
+            assert row is not None and row[0] == "他人电脑用户文件夹下的聊天", f"{key}: missing foreign session"
+            assert row[1], f"{key}: user_id must be mapped to a real account"
+            assert row[2], f"{key}: missing cwd must be repaired"
+            locs = engine._locate_session_transcripts(p, sid, row[2])
+            assert any(l.get("text") and "另一台电脑上用户文件夹" in l["text"] for l in locs), f"{key}: transcript missing"
+
+        # Second sync: incremental fast path, no redundant writes / backups
+        idx_before = len(list_backups(engine.base_dir))
+        rep2 = engine.sync_all(reason="foreign-second", force_full=True, runtime=rt)
+        assert not rep2["errors"], rep2["errors"]
+        s2 = rep2["sessions"]
+        assert s2["cache_hits"] >= 1, f"incremental cache not used: {s2}"
+        assert s2["sessions_written"] == 0, f"unexpected writes on unchanged sync: {s2}"
+        assert len(list_backups(engine.base_dir)) == idx_before, "incremental backup re-wrote unchanged content"
+        print(f"  他人电脑/用户文件夹聊天（空 cwd + 外部正文目录 + 外来 uid）四端完整同步 ✓；"
+              f"二次同步 cache_hits={s2['cache_hits']} 写入 0，增量跳过重复备份 ✓")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="wbms_synthetic_"))
     old_localappdata = os.environ.get("LOCALAPPDATA")
@@ -1026,6 +1093,7 @@ def main():
         test_account_vault()
         test_ai_home_isolation()
         test_deletion_propagation_and_manual_mode()
+        test_foreign_user_folder_and_incremental()
         print("\nALL SYNTHETIC TESTS PASSED")
     finally:
         if old_localappdata is None:

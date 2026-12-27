@@ -492,6 +492,8 @@ def load_user_config() -> dict:
         # account when a clone logs into a new one); accounts are saved in the account vault.
         # "follow": legacy behaviour — newest credential is mirrored to the same-brand original.
         "auth_mode": "independent",
+        # Incremental sync & backup: skip re-merging / re-backing-up unchanged sessions.
+        "incremental_sync": True,
     }
     try:
         if cfg_path.is_file():

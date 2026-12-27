@@ -30,23 +30,28 @@ from .profiles import (
 )
 from .sync_engine import SyncEngine
 
-# Palette
-BG = "#0f1115"
-PANEL = "#171a21"
-CARD = "#1c2029"
-CARD_HOVER = "#232836"
-BORDER = "#2a3040"
-TEXT = "#e8ebf2"
-MUTED = "#8b93a7"
+# Palette — refined slate-dark theme with clearer hierarchy and contrast
+BG = "#11151c"
+PANEL = "#171d27"
+CARD = "#1d2432"
+CARD_HOVER = "#263044"
+BORDER = "#2d384c"
+TEXT = "#eef2f9"
+MUTED = "#98a6be"
 ACCENT = "#3b82f6"
 ACCENT_HOVER = "#2563eb"
-GREEN = "#22c55e"
-AMBER = "#f59e0b"
-RED = "#ef4444"
-PURPLE = "#8b5cf6"
-CYAN = "#06b6d4"
+GREEN = "#34d399"
+AMBER = "#fbbf24"
+RED = "#f87171"
+PURPLE = "#a78bfa"
+CYAN = "#22d3ee"
+SOFT_BLUE = "#93c5fd"
+OK_GREEN = "#4ade80"
+RUN_BG = "#103527"
+MANUAL_BG = "#3a2c10"
+IDLE_BG = "#2a3242"
 
-BRAND_COLOR = {"cn": "#3b82f6", "ai": "#8b5cf6"}
+BRAND_COLOR = {"cn": "#3b82f6", "ai": "#a78bfa"}
 
 
 def _icon_path(name: str) -> str:
@@ -78,8 +83,8 @@ class App:
         self.root = tk.Tk()
         self.root.title(f"{APP_DISPLAY_NAME} v{__version__}")
         self.root.configure(bg=BG)
-        self.root.geometry("1180x800")
-        self.root.minsize(1020, 700)
+        self.root.geometry("1240x940")
+        self.root.minsize(1060, 780)
         try:
             self.root.iconbitmap(_icon_path("manager"))
         except Exception:
@@ -132,13 +137,13 @@ class App:
         except Exception:
             pass
         st.configure(".", background=BG, foreground=TEXT, fieldbackground=PANEL, bordercolor=BORDER, darkcolor=PANEL, lightcolor=PANEL)
-        st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 6, 0, 0))
+        st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 8, 0, 0))
         st.configure(
             "TNotebook.Tab",
-            background="#1b1f29",
+            background=PANEL,
             foreground=MUTED,
-            padding=(16, 8),
-            font=("Microsoft YaHei UI", 9),
+            padding=(20, 10),
+            font=("Microsoft YaHei UI", 10, "bold"),
             borderwidth=0,
         )
         st.map(
@@ -152,7 +157,7 @@ class App:
             background=PANEL,
             fieldbackground=PANEL,
             foreground=TEXT,
-            rowheight=28,
+            rowheight=30,
             font=("Microsoft YaHei UI", 9),
             borderwidth=0,
         )
@@ -164,7 +169,7 @@ class App:
             borderwidth=0,
             relief="flat",
         )
-        st.map("Treeview", background=[("selected", "#243a63")], foreground=[("selected", TEXT)])
+        st.map("Treeview", background=[("selected", "#24406b")], foreground=[("selected", TEXT)])
         st.configure("Vertical.TScrollbar", background=CARD, troughcolor=BG, bordercolor=BG, arrowcolor=MUTED)
 
     # ------------------------------------------------------------------ helpers
@@ -172,13 +177,13 @@ class App:
         tk = self.tk
         palette = {
             "primary": (ACCENT, "#ffffff", ACCENT_HOVER),
-            "success": ("#166534", "#dcfce7", "#15803d"),
-            "danger": ("#7f1d1d", "#fecaca", "#991b1b"),
-            "normal": ("#232838", TEXT, "#2d3448"),
+            "success": ("#0f5132", "#d1fae5", "#146c43"),
+            "danger": ("#7f1d1d", "#fee2e2", "#991b1b"),
+            "normal": ("#283347", TEXT, "#33425c"),
             "ghost": (CARD, MUTED, CARD_HOVER),
         }
         bg, fg, hover = palette.get(kind, palette["normal"])
-        font = ("Microsoft YaHei UI", 8 if small else 9, "bold" if kind == "primary" else "normal")
+        font = ("Microsoft YaHei UI", 9 if small else 10, "bold" if kind in ("primary", "success") else "normal")
         b = tk.Button(
             parent,
             text=text,
@@ -224,22 +229,22 @@ class App:
         root = self.root
 
         # Header
-        header = tk.Frame(root, bg=BG, height=74)
-        header.pack(fill="x", padx=20, pady=(14, 6))
+        header = tk.Frame(root, bg=BG, height=86)
+        header.pack(fill="x", padx=22, pady=(14, 6))
         header.pack_propagate(False)
         try:
             from PIL import Image, ImageTk
 
-            self._logo_img = ImageTk.PhotoImage(Image.open(_png_path("manager")).resize((48, 48)))
-            tk.Label(header, image=self._logo_img, bg=BG).pack(side="left", padx=(0, 12))
+            self._logo_img = ImageTk.PhotoImage(Image.open(_png_path("manager")).resize((52, 52)))
+            tk.Label(header, image=self._logo_img, bg=BG).pack(side="left", padx=(0, 14))
         except Exception:
             pass
         title_box = tk.Frame(header, bg=BG)
         title_box.pack(side="left", fill="y")
-        tk.Label(title_box, text=APP_DISPLAY_NAME, bg=BG, fg=TEXT, font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w", pady=(4, 0))
+        tk.Label(title_box, text=APP_DISPLAY_NAME, bg=BG, fg=TEXT, font=("Microsoft YaHei UI", 18, "bold")).pack(anchor="w", pady=(6, 0))
         tk.Label(
             title_box,
-            text="四端会话互通 · 各实例账号独立可切换 · 防损坏安全同步 · 跨账号无损接手续聊 · Skills 校验备份",
+            text="四端会话互通 · 各实例账号独立可切换 · 增量同步与备份 · 防损坏安全写入",
             bg=BG,
             fg=MUTED,
             font=("Microsoft YaHei UI", 9),
@@ -250,8 +255,8 @@ class App:
         self.pill_label = tk.Label(
             right,
             text="● 同步守护运行中",
-            bg="#0f2a1b",
-            fg="#4ade80",
+            bg=RUN_BG,
+            fg=OK_GREEN,
             font=("Microsoft YaHei UI", 9, "bold"),
             padx=12,
             pady=5,
@@ -259,15 +264,20 @@ class App:
         self.pill_label.pack(side="top", anchor="e", pady=(8, 8))
         btns = tk.Frame(right, bg=BG)
         btns.pack(side="top", anchor="e")
-        self._mk_btn(btns, "立即同步信息", self.on_sync_now, "primary").pack(side="left", padx=(0, 8))
-        self._mk_btn(btns, "刷新分身窗口", self.on_refresh_windows, "normal").pack(side="left", padx=(0, 8))
-        self._mk_btn(btns, "打开备份目录", self.on_open_backups, "normal").pack(side="left")
+        self._mk_btn(btns, "⟳  立即同步", self.on_sync_now, "primary").pack(side="left", padx=(0, 8))
+        self._mk_btn(btns, "刷新窗口", self.on_refresh_windows, "normal").pack(side="left", padx=(0, 8))
+        self._mk_btn(btns, "备份目录", self.on_open_backups, "normal").pack(side="left")
 
         # Body container
         body = tk.Frame(root, bg=BG)
-        body.pack(fill="both", expand=True, padx=20, pady=(4, 8))
+        body.pack(fill="both", expand=True, padx=22, pady=(2, 8))
 
-        # Cards grid (2x2)
+        # Section label + Cards grid (2x2)
+        sec = tk.Frame(body, bg=BG)
+        sec.pack(fill="x", pady=(0, 6))
+        tk.Label(sec, text="实例总览", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        tk.Label(sec, text="每个实例可独立登录不同账号，点卡片「切换账号…」选择已保存账号", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=12)
+
         cards_frame = tk.Frame(body, bg=BG)
         cards_frame.pack(fill="x", pady=(0, 10))
         cards_frame.grid_columnconfigure(0, weight=1, uniform="c")
@@ -276,14 +286,18 @@ class App:
         order = ["cn-main", "cn-clone", "ai-main", "ai-clone"]
         for idx, key in enumerate(order):
             card = self._build_card(cards_frame, self.profiles[key])
-            card["frame"].grid(row=idx // 2, column=idx % 2, sticky="nsew", padx=(0 if idx % 2 == 0 else 8, 0), pady=(0, 8))
+            card["frame"].grid(row=idx // 2, column=idx % 2, sticky="nsew", padx=(0 if idx % 2 == 0 else 10, 0), pady=(0, 10))
             self.cards[key] = card
 
-        # Options bar
+        # Options bar (two tidy rows; manual sync button sits right next to "自动同步")
         opt = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         opt.pack(fill="x", pady=(0, 10))
         inner = tk.Frame(opt, bg=CARD)
-        inner.pack(fill="x", padx=12, pady=8)
+        inner.pack(fill="x", padx=14, pady=10)
+        opt_row1 = tk.Frame(inner, bg=CARD)
+        opt_row1.pack(fill="x", pady=(0, 6))
+        opt_row2 = tk.Frame(inner, bg=CARD)
+        opt_row2.pack(fill="x")
         self.var_cross = tk.BooleanVar(value=bool(self.config.get("cross_brand", True)))
         self.var_skills = tk.BooleanVar(value=bool(self.config.get("sync_skills", True)))
         self.var_cfg = tk.BooleanVar(value=bool(self.config.get("sync_user_config", True)))
@@ -292,9 +306,9 @@ class App:
         self.var_autostart = tk.BooleanVar(value=bool(self.config.get("auto_start_windows", False)))
         self.var_interval = tk.IntVar(value=int(self.config.get("sync_interval_sec", 20)))
 
-        def mk_check(text, var, tip=""):
+        def mk_check(parent, text, var, tip=""):
             cb = tk.Checkbutton(
-                inner,
+                parent,
                 text=text,
                 variable=var,
                 bg=CARD,
@@ -313,15 +327,18 @@ class App:
                 cb.bind("<Leave>", lambda e: self.status_hint.configure(text=""))
             return cb
 
-        mk_check("四端互通（国内 ↔ 国际共享会话）", self.var_cross, "开启后 4 个实例（国内原版/国内分身/国际原版/国际分身）共享全部会话，跨账号自动映射模型").pack(side="left", padx=(0, 12))
-        mk_check("自动同步（不勾选 = 手动点按钮同步）", self.var_auto_sync, "勾选：按间隔定时同步 + 检测到实例启动/退出自动同步；不勾选（默认）：只在点顶部「立即同步信息」时同步——同账号、不同账号、是否同时运行都可以手动同步").pack(side="left", padx=(0, 12))
-        mk_check("同步自定义 Skills", self.var_skills, "4 端 skills/ 目录按最新版本合并分发，SHA-256 校验，修改前自动备份").pack(side="left", padx=(0, 12))
-        mk_check("同步同品牌用户配置/身份文件", self.var_cfg, "settings.json、mcp.json、SOUL.md/USER.md、全局记忆等同品牌同步").pack(side="left", padx=(0, 12))
-        mk_check("自动修复缺失工作目录", self.var_cwd, "原工作目录被删除时（会导致 4011 静默打不开），自动映射到空间目录或恢复目录").pack(side="left", padx=(0, 12))
+        # Row 1 — core sync controls; the manual sync button is placed right beside "自动同步"
+        mk_check(opt_row1, "四端互通（国内 ↔ 国际）", self.var_cross, "开启后 4 个实例共享全部会话，跨账号自动映射模型").pack(side="left", padx=(0, 16))
+        mk_check(opt_row1, "自动同步", self.var_auto_sync, "勾选：定时 + 实例启动/退出自动同步；不勾选（默认）：仅手动点「立即同步」时同步").pack(side="left", padx=(0, 8))
+        self._mk_btn(opt_row1, "▶ 立即同步（手动）", self.on_sync_now, "primary", small=True).pack(side="left", padx=(0, 16))
+        mk_check(opt_row1, "同步自定义 Skills", self.var_skills, "4 端 skills/ 目录按最新版本合并分发，SHA-256 校验，增量备份").pack(side="left", padx=(0, 16))
+        mk_check(opt_row1, "同步用户配置/身份", self.var_cfg, "settings.json、mcp.json、SOUL.md/USER.md、全局记忆等同品牌同步").pack(side="left")
 
-        tk.Label(inner, text="间隔", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(6, 2))
+        # Row 2 — repair + auto interval
+        mk_check(opt_row2, "自动修复缺失工作目录", self.var_cwd, "原工作目录被删除时（会导致 4011 静默打不开），自动映射到空间目录或恢复目录").pack(side="left", padx=(0, 16))
+        tk.Label(opt_row2, text="自动同步间隔", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 6))
         sp = tk.Spinbox(
-            inner,
+            opt_row2,
             from_=10,
             to=300,
             increment=5,
@@ -338,7 +355,8 @@ class App:
         )
         sp.pack(side="left")
         sp.bind("<FocusOut>", lambda e: self.on_options_changed())
-        tk.Label(inner, text="秒", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(2, 8))
+        tk.Label(opt_row2, text="秒", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(2, 10))
+        tk.Label(opt_row2, text="增量同步与备份已开启 · 未变化内容不重复备份", bg=CARD, fg=SOFT_BLUE, font=("Microsoft YaHei UI", 8)).pack(side="left")
 
         # Notebook
         nb = ttk.Notebook(body)
@@ -365,9 +383,9 @@ class App:
         sb = ttk.Scrollbar(t1, orient="vertical", command=self.log_text.yview)
         sb.pack(side="right", fill="y")
         self.log_text.configure(yscrollcommand=sb.set)
-        self.log_text.tag_configure("INFO", foreground="#93c5fd")
-        self.log_text.tag_configure("OK", foreground="#4ade80")
-        self.log_text.tag_configure("WARN", foreground="#fbbf24")
+        self.log_text.tag_configure("INFO", foreground=SOFT_BLUE)
+        self.log_text.tag_configure("OK", foreground=OK_GREEN)
+        self.log_text.tag_configure("WARN", foreground=AMBER)
         self.log_text.tag_configure("ERROR", foreground="#f87171")
         self.log_text.tag_configure("TS", foreground="#64748b")
 
@@ -448,9 +466,11 @@ class App:
             "• 防损坏：JSONL 以 conversationRequestId 轮次为整体合并、按记录 id 去重择优、把全部分支重建成一条严格单链（tip 回溯 100% 可达）、重写 plans 路径、强制校验重复 id/工具调用配对/父链完整，校验不过绝不落盘；写入一律临时文件+原子替换；正在生成/刚写入的会话自动跳过延后；跨进程互斥锁防止并发同步；每次写库/覆盖 JSONL/改技能前自动备份（SQLite backup API 一致性快照）。\n"
             "• 四端互通 + 无损续聊：会话正文、子代理/工具结果目录、plans、tasks（Todo 进度）、artifact-index、changes-index/detail、blobs、file-history 一并同步；跨账号按目标模型目录自动映射模型并修正 context_window（同 ID 可用则原样保留，例如 hy4flash-free、kimi-k3.2-flash 两端通用）。所有实例共享同一台电脑的真实工作目录，任务产物原地保留。\n"
             "• 续聊小贴士：同一会话同一时间只在一个实例里“发消息”（同时查看没问题）；若在另一个实例续聊时遇到 4013“该会话正被其他 WorkBuddy 实例占用”，先关闭原实例中该会话页或退出原实例后再发送即可（客户端写锁机制，属正常保护）。\n"
-            "• 同步方式（默认手动）：点顶部「立即同步信息」即对四个实例做一次全量同步——四个实例无论是同一账号还是不同账号、是否同时运行都可以手动同步；需要时可勾选「自动同步」恢复定时/事件触发。任意一端在客户端里删除会话后，下次同步会把该删除同步到其他实例（以删除时间为准；若删除后另一端又继续聊过，则以较新的续聊为准，不会被误删）。正在生成中的会话会延后并在下次同步时补齐。\n\n"
+            "• 同步方式（默认手动）：点「立即同步」即对四个实例做一次全量同步——四个实例无论是同一账号还是不同账号、是否同时运行都可以手动同步；需要时可勾选「自动同步」恢复定时/事件触发。任意一端在客户端里删除会话后，下次同步会把该删除同步到其他实例（以删除时间为准；若删除后另一端又继续聊过，则以较新的续聊为准，不会被误删）。正在生成中的会话会延后并在下次同步时补齐。\n\n"
+            "• 增量同步与增量备份（v1.2）：内置会话级指纹缓存与内容寻址备份，未变化的会话不再重复合并/校验/写入，未变化的数据库/正文/Skills 不再重复备份——启动与同步速度大幅提升。任何外部改动都会使指纹失效并自动回退到完整安全流程。\n"
+            "• 他人电脑 / 用户文件夹下的聊天：即使会话的工作目录已失效或为空、正文落在 projects/ 之外的用户文件夹、或来自另一个账号，也会被收集、修复工作目录、映射账号归属后完整同步到四端。\n\n"
             "【备份与恢复】\n"
-            "备份目录：%LOCALAPPDATA%\\WorkBuddyMultiSync\\backups\\ （db/ 每次写库前的整库快照，jsonl/ 覆盖前的正文备份，skills/ 修改前的技能目录备份，repairs/ 修复前备份）。恢复时先关闭对应 WorkBuddy 实例，再把备份文件复制回对应目录即可。\n"
+            "备份目录：%LOCALAPPDATA%\\WorkBuddyMultiSync\\backups\\ （cas/ 内容寻址的增量备份，按 SHA-256 去重，保留每个逻辑文件最近 20 个版本；db/、jsonl/、skills/、repairs/、files/ 为兼容旧版的备份）。索引在 state\\backup_index.json，删除/归档审计在 state\\deletions.jsonl——删除或归档会话不会销毁其历史备份，可随时从备份恢复。恢复时先关闭对应 WorkBuddy 实例，再把备份文件复制回对应目录即可。\n"
         )
         ex = tk.Text(t4, bg="#0c0e13", fg=TEXT, relief="flat", bd=0, font=("Microsoft YaHei UI", 9), wrap="word", padx=14, pady=12, spacing1=2, spacing3=2)
         ex.insert("1.0", explain)
@@ -461,63 +481,63 @@ class App:
         ex.configure(yscrollcommand=ex_sb.set)
 
         # Status bar
-        status = tk.Frame(root, bg="#0b0d11", height=30)
+        status = tk.Frame(root, bg="#0c1017", height=30)
         status.pack(fill="x", side="bottom")
         status.pack_propagate(False)
-        self.status_hint = tk.Label(status, text="就绪", bg="#0b0d11", fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w")
-        self.status_hint.pack(side="left", padx=14)
-        self.status_right = tk.Label(status, text="", bg="#0b0d11", fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="e")
-        self.status_right.pack(side="right", padx=14)
+        self.status_hint = tk.Label(status, text="就绪", bg="#0c1017", fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w")
+        self.status_hint.pack(side="left", padx=16)
+        self.status_right = tk.Label(status, text="", bg="#0c1017", fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="e")
+        self.status_right.pack(side="right", padx=16)
 
     def _build_card(self, parent, p: InstanceProfile) -> dict:
         tk = self.tk
         brand_color = BRAND_COLOR.get(p.brand, ACCENT)
         frame = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         # left accent bar
-        bar = tk.Frame(frame, bg=brand_color, width=5)
+        bar = tk.Frame(frame, bg=brand_color, width=6)
         bar.pack(side="left", fill="y")
         inner = tk.Frame(frame, bg=CARD)
-        inner.pack(side="left", fill="both", expand=True, padx=12, pady=10)
+        inner.pack(side="left", fill="both", expand=True, padx=14, pady=9)
+
         top = tk.Frame(inner, bg=CARD)
         top.pack(fill="x")
-        try:
-            from PIL import Image, ImageTk
-
-            ico_name = f"clone_{p.brand}" if p.is_clone else "manager"
-            # use brand-colored icon for clone; original uses tiny colored dot instead of manager logo
-        except Exception:
-            pass
-        tk.Label(top, text=f"● {p.label}", bg=CARD, fg=brand_color, font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
-        status_lbl = tk.Label(top, text="未运行", bg="#262c3a", fg=MUTED, font=("Microsoft YaHei UI", 8, "bold"), padx=8, pady=2)
+        badge = tk.Label(top, text="分身" if p.is_clone else "原版", bg=brand_color, fg="#ffffff",
+                         font=("Microsoft YaHei UI", 8, "bold"), padx=7, pady=2)
+        badge.pack(side="left", padx=(0, 8))
+        tk.Label(top, text=p.label, bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        status_lbl = tk.Label(top, text="未运行", bg=IDLE_BG, fg=MUTED, font=("Microsoft YaHei UI", 8, "bold"), padx=9, pady=3)
         status_lbl.pack(side="right")
 
-        acct_lbl = tk.Label(inner, text="账号：读取中…", bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 9), anchor="w")
+        acct_lbl = tk.Label(inner, text="账号：读取中…", bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 10), anchor="w")
         acct_lbl.pack(fill="x", pady=(6, 1))
         auth_lbl = tk.Label(inner, text="登录态：检查中…", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w")
         auth_lbl.pack(fill="x")
         meta_lbl = tk.Label(inner, text="会话：-   自定义 Skills：-", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w")
-        meta_lbl.pack(fill="x", pady=(1, 2))
-        path_lbl = tk.Label(inner, text=f"数据目录：{p.config_dir}", bg=CARD, fg="#5f6880", font=("Microsoft YaHei UI", 8), anchor="w")
-        path_lbl.pack(fill="x", pady=(0, 6))
+        meta_lbl.pack(fill="x", pady=(2, 1))
+        path_lbl = tk.Label(inner, text=f"数据目录：{p.config_dir}", bg=CARD, fg="#6f7d96", font=("Microsoft YaHei UI", 8), anchor="w")
+        path_lbl.pack(fill="x", pady=(0, 7))
 
-        btn_row = tk.Frame(inner, bg=CARD)
-        btn_row.pack(fill="x")
+        # Two tidy button rows: primary actions on top, secondary below
+        row_main = tk.Frame(inner, bg=CARD)
+        row_main.pack(fill="x", pady=(0, 5))
+        row_sub = tk.Frame(inner, bg=CARD)
+        row_sub.pack(fill="x")
         btns = {}
         if p.is_clone:
-            btns["prepare"] = self._mk_btn(btn_row, "初始化/修复环境", lambda k=p.key: self.on_prepare_clone(k), "normal", small=True)
-            btns["prepare"].pack(side="left", padx=(0, 6))
-            btns["switch"] = self._mk_btn(btn_row, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
-            btns["switch"].pack(side="left", padx=(0, 6))
-            btns["launch"] = self._mk_btn(btn_row, "启动分身（先同步）", lambda k=p.key: self.on_launch_clone(k), "primary", small=True)
-            btns["launch"].pack(side="left", padx=(0, 6))
-            btns["close"] = self._mk_btn(btn_row, "关闭分身", lambda k=p.key: self.on_close_clone(k), "danger", small=True)
+            btns["launch"] = self._mk_btn(row_main, "启动分身（先同步）", lambda k=p.key: self.on_launch_clone(k), "primary", small=True)
+            btns["launch"].pack(side="left", padx=(0, 8))
+            btns["switch"] = self._mk_btn(row_main, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
+            btns["switch"].pack(side="left")
+            btns["prepare"] = self._mk_btn(row_sub, "初始化/修复环境", lambda k=p.key: self.on_prepare_clone(k), "ghost", small=True)
+            btns["prepare"].pack(side="left", padx=(0, 8))
+            btns["close"] = self._mk_btn(row_sub, "关闭分身", lambda k=p.key: self.on_close_clone(k), "danger", small=True)
             btns["close"].pack(side="left")
         else:
-            btns["launch"] = self._mk_btn(btn_row, "同步后打开原版", lambda k=p.key: self.on_launch_clone(k), "normal", small=True)
-            btns["launch"].pack(side="left", padx=(0, 6))
-            btns["switch"] = self._mk_btn(btn_row, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
-            btns["switch"].pack(side="left", padx=(0, 6))
-            btns["close"] = self._mk_btn(btn_row, "关闭原版", lambda k=p.key: self.on_close_clone(k), "ghost", small=True)
+            btns["launch"] = self._mk_btn(row_main, "同步后打开原版", lambda k=p.key: self.on_launch_clone(k), "normal", small=True)
+            btns["launch"].pack(side="left", padx=(0, 8))
+            btns["switch"] = self._mk_btn(row_main, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
+            btns["switch"].pack(side="left")
+            btns["close"] = self._mk_btn(row_sub, "关闭原版", lambda k=p.key: self.on_close_clone(k), "ghost", small=True)
             btns["close"].pack(side="left")
         return {
             "frame": frame,
@@ -576,9 +596,9 @@ class App:
             running = bool(info.get("running"))
             # status pill
             if running:
-                card["status"].configure(text=f"● 运行中 ({len(info.get('pids') or [])})", bg="#0f2a1b", fg="#4ade80")
+                card["status"].configure(text=f"● 运行中 ({len(info.get('pids') or [])})", bg=RUN_BG, fg=OK_GREEN)
             else:
-                card["status"].configure(text="○ 未运行", bg="#262c3a", fg=MUTED)
+                card["status"].configure(text="○ 未运行", bg=IDLE_BG, fg=MUTED)
             # account & auth (per-instance independent account; see wbms.accounts)
             ci = current_identity(p)
             uid = ci.get("uid") or info.get("uid") or get_uid(p)
@@ -591,15 +611,15 @@ class App:
                 if p.is_clone:
                     kb_ok = auth.get("keyblob_matches_original")
                     if kb_ok is True:
-                        auth_txt, auth_color = "登录态：跟随原版（keyblob 校验一致 ✓ 免重复登录）", "#4ade80"
+                        auth_txt, auth_color = "登录态：跟随原版（keyblob 校验一致 ✓ 免重复登录）", OK_GREEN
                     elif kb_ok is False:
                         auth_txt, auth_color = "登录态：keyblob 与原版不一致 ⚠ 请点「初始化/修复环境」", AMBER
                     else:
-                        auth_txt, auth_color = ("登录态：keyblob 已就绪" if auth["keyblob_exists"] else "登录态：尚未初始化（点「初始化/修复环境」）"), MUTED if not auth["keyblob_exists"] else "#93c5fd"
+                        auth_txt, auth_color = ("登录态：keyblob 已就绪" if auth["keyblob_exists"] else "登录态：尚未初始化（点「初始化/修复环境」）"), MUTED if not auth["keyblob_exists"] else SOFT_BLUE
                 else:
                     auth_txt, auth_color = (
                         ("登录态：凭证文件就绪（与分身自动同步）" if auth["auth_info_exists"] else "登录态：未检测到凭证文件（请先登录一次原版）"),
-                        "#93c5fd" if auth["auth_info_exists"] else AMBER,
+                        SOFT_BLUE if auth["auth_info_exists"] else AMBER,
                     )
                 if auth.get("logout_marker"):
                     auth_txt = "⚠ 检测到登出标记 .logged-out（请重新登录原版）"
@@ -614,7 +634,7 @@ class App:
                         auth_txt = "登录态：独立账号（与原版互不影响 ✓）" + ("｜与原版同号" if same else "")
                     else:
                         auth_txt = "登录态：凭证就绪（账号独立，不会被分身登录覆盖 ✓）"
-                    auth_color = "#4ade80"
+                    auth_color = OK_GREEN
                 elif p.is_clone:
                     auth_txt, auth_color = "登录态：尚未初始化（点「初始化/修复环境」）", AMBER
                 else:
@@ -653,7 +673,7 @@ class App:
             s = rep.get("sessions") or {}
             sk = rep.get("skills") or {}
             self.status_right.configure(
-                text=f"上次同步 {st['last_sync_at']}（{rep.get('reason','')}）｜会话写入 {s.get('sessions_written',0)} · 活跃延后 {s.get('deferred_active',0)} · Skills 更新 {sk.get('skills_updated',0)} · {rep.get('duration_ms',0)}ms"
+                text=f"上次同步 {st['last_sync_at']}（{rep.get('reason','')}）｜写入 {s.get('sessions_written',0)} · 增量命中 {s.get('cache_hits',0)} · 删除同步 {s.get('deleted',0)} · 延后 {s.get('deferred_active',0)} · 备份省略 {s.get('backups_skipped',0)} · {rep.get('duration_ms',0)}ms"
             )
 
     def refresh_session_catalog(self):
@@ -720,9 +740,9 @@ class App:
     def _update_mode_pill(self):
         try:
             if self._auto_sync_enabled():
-                self.pill_label.configure(text="● 自动同步中", bg="#0f2a1b", fg="#4ade80")
+                self.pill_label.configure(text="● 自动同步中", bg=RUN_BG, fg=OK_GREEN)
             else:
-                self.pill_label.configure(text="● 手动同步模式 · 点「立即同步信息」", bg="#2b2410", fg="#fbbf24")
+                self.pill_label.configure(text="● 手动同步模式 · 点「立即同步」", bg=MANUAL_BG, fg=AMBER)
         except Exception:
             pass
 
@@ -847,7 +867,7 @@ class App:
                 if self._auto_sync_enabled():
                     self.daemon.sync_now(f"{self.profiles[key].label}退出后回写同步", force_full=False)
                 else:
-                    self.log_q.put(("INFO", "手动同步模式：关闭后不自动同步；需要时点顶部「立即同步信息」"))
+                    self.log_q.put(("INFO", "手动同步模式：关闭后不自动同步；需要时点「立即同步」"))
             self.ui_q.put(("refresh_cards", None))
 
         self._run_bg(job)
@@ -1136,7 +1156,7 @@ class App:
                     detail = iss["detail"]["reason"]
                 tree.insert("", "end", values=(aud.get("label", key), str(iss.get("title"))[:28], codes, detail[:120]))
         if total == 0:
-            self.audit_summary.configure(text="✓ 4 个实例全部健康：数据库完整、正文可读、工具配对与父链完整、cwd 有效、归属一致", fg="#4ade80")
+            self.audit_summary.configure(text="✓ 4 个实例全部健康：数据库完整、正文可读、工具配对与父链完整、cwd 有效、归属一致", fg=OK_GREEN)
         else:
             self.audit_summary.configure(text=f"发现 {total} 个异常会话（可点击「一键修复检测出的问题」，修复前自动备份）", fg=AMBER)
 

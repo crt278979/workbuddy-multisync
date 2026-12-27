@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .auth_cfg import ensure_clone_auth_and_config, inspect_auth_status, sync_auth_pair
+from .backup_store import backup_db_snapshot, backup_file, record_deletion
+from .sync_cache import SyncCache, row_stamp, source_signature, target_file_stamp
 from .db_util import (
     build_session_row_for_target,
     integrity_check,
@@ -135,6 +137,8 @@ class SyncEngine:
         self.log_cb = log_cb
         self.config = config if config is not None else load_user_config()
         self.last_report: dict = {}
+        self.sync_cache = SyncCache(self.base_dir)
+        self._extra_idx: dict[str, dict[str, str]] = {}
 
     def log(self, level: str, msg: str) -> None:
         _default_log(level, msg)
@@ -232,6 +236,9 @@ class SyncEngine:
     ) -> dict:
         t0 = time.time()
         cfg = self.config or load_user_config()
+        # Rebuild the shallow "extra transcript" index once per sync pass so chats that
+        # appeared in a user folder since the last run are discovered.
+        self._extra_idx.clear()
         if runtime is None:
             runtime = profiles_with_runtime(self.profiles)
 
@@ -288,8 +295,9 @@ class SyncEngine:
 
             if do_sess:
                 try:
+                    cache = self.sync_cache if cfg.get("incremental_sync", True) else None
                     report["sessions"] = self._sync_sessions_inner(
-                        snapshots, tmpdir, runtime, cfg, force_full=force_full, report=report
+                        snapshots, tmpdir, runtime, cfg, force_full=force_full, report=report, cache=cache
                     )
                     # Fill missing content-addressed blobs/file-history (attachments & rollback snapshots)
                     try:
@@ -315,6 +323,12 @@ class SyncEngine:
                     report["warnings"].append(f"跨品牌身份文件同步跳过: {e}")
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+        if cfg.get("incremental_sync", True) and not report["errors"]:
+            try:
+                self.sync_cache.flush()
+            except Exception as e:
+                report["warnings"].append(f"增量缓存保存跳过: {e}")
 
         report["duration_ms"] = int((time.time() - t0) * 1000)
         self.last_report = report
@@ -428,7 +442,57 @@ class SyncEngine:
                         "size": os.path.getsize(main_path) if main_path and os.path.isfile(main_path) else 0,
                     }
                 )
+        if not found:
+            # Fallback for chats that landed outside projects_dir (e.g. a user folder,
+            # an older layout, or a session migrated from another machine). Built once
+            # per config_dir and queried by exact session id, so it is cheap and safe.
+            extra = self._extra_transcript_index(p)
+            alt = extra.get(sid)
+            if alt and os.path.isfile(alt):
+                text = None
+                try:
+                    with open(alt, "r", encoding="utf-8", errors="strict") as f:
+                        text = f.read()
+                except (OSError, UnicodeDecodeError):
+                    pass
+                found.append(
+                    {
+                        "project_dir": os.path.dirname(alt),
+                        "main_path": alt,
+                        "text": text,
+                        "child_dir": alt[:-6] if os.path.isdir(alt[:-6]) else None,
+                        "acp_file": alt[:-6] + ".acp-session.json" if os.path.isfile(alt[:-6] + ".acp-session.json") else None,
+                        "rollback_file": None,
+                        "mtime": os.path.getmtime(alt),
+                        "size": os.path.getsize(alt),
+                    }
+                )
         return found
+
+    def _extra_transcript_index(self, p: InstanceProfile) -> dict[str, str]:
+        key = norm_cmp(p.config_dir)
+        if key in self._extra_idx:
+            return self._extra_idx[key]
+        idx: dict[str, str] = {}
+        skip = {
+            "node_modules", "Cache", "Code Cache", "GPUCache", "DawnCache", "binaries",
+            "blobs", "file-history", "backups", "projects", "logs", "skills",
+        }
+        root = p.config_dir
+        if os.path.isdir(root):
+            for r, ds, fs in os.walk(root):
+                rel = os.path.relpath(r, root)
+                depth = 0 if rel == "." else rel.count(os.sep) + 1
+                ds[:] = [d for d in ds if d not in skip and not d.startswith(".")]
+                if depth >= 3:
+                    ds[:] = []
+                    continue
+                for f in fs:
+                    # UUID-form session transcripts only
+                    if len(f) == 42 and f[8] == "-" and f.endswith(".jsonl"):
+                        idx.setdefault(f[:-6], os.path.join(r, f))
+        self._extra_idx[key] = idx
+        return idx
 
     def _is_target_session_busy(
         self,
@@ -464,6 +528,7 @@ class SyncEngine:
         cfg: dict,
         force_full: bool,
         report: dict,
+        cache: Optional[SyncCache] = None,
     ) -> dict:
         cross_brand = bool(cfg.get("cross_brand", True))
         repair_cwd = bool(cfg.get("repair_missing_cwd", True))
@@ -481,8 +546,12 @@ class SyncEngine:
             for sid, row in sessions.items():
                 if row.get("deleted_at") is not None:
                     continue  # never propagate deleted stubs as live content
-                if not row.get("cwd") or not str(row.get("id") or ""):
+                if not str(row.get("id") or ""):
                     continue
+                # Do NOT drop sessions with an empty/missing cwd here. Sessions created on
+                # another machine (or in a user folder that no longer exists here) often have
+                # cwd empty or invalid; _resolve_effective_cwd repairs them below so they sync
+                # completely instead of silently disappearing.
                 catalog.setdefault(sid, []).append(pk)
 
         # Tombstones: a soft-delete made on one instance propagates to the others when the
@@ -524,6 +593,8 @@ class SyncEngine:
             "deferred_active": 0,
             "skipped_invalid": 0,
             "cwd_repaired": 0,
+            "cache_hits": 0,
+            "backups_skipped": 0,
             "per_target": {k: {"inserted": 0, "updated": 0, "deferred": 0, "deleted": 0} for k in self.profiles},
         }
 
@@ -604,15 +675,18 @@ class SyncEngine:
                         continue
                     try:
                         if tk not in db_backup_done:
-                            bdir = self.backups_root / "db" / backup_pass_id
-                            bdir.mkdir(parents=True, exist_ok=True)
-                            snapshot_db(t.db_path, str(bdir / f"{tk}_workbuddy.db"))
+                            bres = backup_db_snapshot(self.base_dir, f"db/{tk}", t.db_path, source=t.label)
+                            if not bres.get("changed"):
+                                out["backups_skipped"] += 1
                             db_backup_done.add(tk)
                         with write_tx(t.db_path) as con:
                             con.execute("UPDATE sessions SET deleted_at=? WHERE id=? AND deleted_at IS NULL", (int(del_at), sid))
                         out["deleted"] += 1
                         out["per_target"][tk]["deleted"] += 1
-                        self.log("INFO", f"{t.label}：会话「{(del_title or sid)[:24]}」已按另一端的删除操作同步删除")
+                        if cache:
+                            cache.drop(sid)
+                        record_deletion(self.base_dir, sid=sid, title=del_title, origin=t.label, deleted_at=int(del_at))
+                        self.log("INFO", f"{t.label}：会话「{(del_title or sid)[:24]}」已按另一端的删除操作同步删除（已留存增量备份与审计记录）")
                     except Exception as e:
                         report["warnings"].append(f"{t.label} 删除同步失败 {sid[:8]}: {e}")
 
@@ -664,13 +738,58 @@ class SyncEngine:
                     if not exists_anywhere or len(snap_data[src_pks[0]][0]) == 0:
                         continue
 
+                # Collect canonical companion tree per session (relative -> (src_abs, mtime))
+                companion_map = self._collect_session_companions(sid, src_pks, ref_row.get("cwd"))
+
+                # --- Incremental fast path -------------------------------------------
+                # If the canonical sources and every target's last-written state are all
+                # unchanged since the last successful sync, skip the expensive merge,
+                # validation and re-write entirely. Any external edit invalidates it.
+                src_sig = source_signature(locs_by_pk, ref_row, companion_map) if cache is not None else ""
+                if cache is not None:
+                    cached = cache.get(sid)
+                    if cached and cached.get("src_sig") == src_sig and isinstance(cached.get("dst"), dict):
+                        all_clean = True
+                        for tk in scope_keys:
+                            cdst = cached["dst"].get(tk)
+                            if not cdst:
+                                all_clean = False
+                                break
+                            t = self.profiles[tk]
+                            if not os.path.isfile(t.db_path):
+                                all_clean = False
+                                break
+                            keys = workspace_key_candidates(eff_cwd)
+                            tdirs = [os.path.join(t.projects_dir, keys[0])]
+                            existing = None
+                            try:
+                                ro = sqlite3.connect(f"file:{t.db_path}?mode=ro", uri=True, timeout=5)
+                                ro.row_factory = sqlite3.Row
+                                r = ro.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+                                existing = dict(r) if r else None
+                                ro.close()
+                            except Exception:
+                                existing = None
+                            if existing:
+                                for l in self._locate_session_transcripts(t, sid, existing.get("cwd")):
+                                    d = l["project_dir"]
+                                    if norm_cmp(d) not in {norm_cmp(x) for x in tdirs} and os.path.isfile(os.path.join(d, f"{sid}.jsonl")):
+                                        tdirs.append(d)
+                            if (
+                                target_file_stamp(tdirs, sid) != cdst.get("file")
+                                or row_stamp(existing) != cdst.get("row")
+                            ):
+                                all_clean = False
+                                break
+                        if all_clean:
+                            out["cache_hits"] += 1
+                            continue
+                # ----------------------------------------------------------------------
+
                 if sid not in merged_cache:
                     if text_sources:
-                        mt, minfo = merge_transcripts(text_sources, sid, dst_plans_dir=None)
-                        # Note: merge without plan rewriting first to compute canonical structure,
-                        # then per-target rewrite plan paths from a fixed source plans dir.
-                        # To keep plan rewrite exact per target, merge raw lines with source plans prefix
-                        # replaced per source inside merge_transcripts via dst_plans_dir placeholder.
+                        # Merge once with a fixed plans-dir placeholder; per-target plan paths
+                        # are rewritten from this canonical text below.
                         placeholder_plans = f"__WBMS_PLANS__/{sid}"
                         mt_ph, minfo = merge_transcripts(
                             text_sources, sid, dst_plans_dir=placeholder_plans
@@ -690,9 +809,6 @@ class SyncEngine:
                 mt_ph = merged_cache.get(sid)
                 if mt_ph is None:
                     continue
-
-                # Collect canonical companion tree per session (relative -> (src_abs, mtime))
-                companion_map = self._collect_session_companions(sid, src_pks, ref_row.get("cwd"))
                 acp_content = None
                 for pk in src_pks:
                     for l in locs_by_pk.get(pk, []):
@@ -719,11 +835,26 @@ class SyncEngine:
                 ref_space_row = snap_data[ref_pk][2].get(ref_space_id) if ref_space_id else None
 
                 # Write to each target in scope
+                cache_dst: dict[str, dict] = {}
                 for tk in scope_keys:
                     t = self.profiles[tk]
                     running = bool(runtime.get(tk, {}).get("running", False))
-                    target_uid = get_uid(t) or (
-                        snap_data[tk][0][sid].get("user_id") if tk in snap_data and sid in snap_data[tk][0] else None
+                    # Fallback chain matters for sessions originating on another machine/
+                    # another account: never skip writing a DB row just because this target
+                    # hasn't resolved its own uid yet.
+                    target_uid = (
+                        get_uid(t)
+                        or (snap_data[tk][0][sid].get("user_id") if tk in snap_data and sid in snap_data[tk][0] else None)
+                        or ref_row.get("user_id")
+                        or next(
+                            (
+                                r.get("user_id")
+                                for _pk, (ss, _u, _sp) in snap_data.items()
+                                for r in [ss.get(sid) or {}]
+                                if r.get("user_id")
+                            ),
+                            None,
+                        )
                     )
                     # Determine target space_id (only keep if exists or source space row can be created)
                     target_space_id = None
@@ -924,21 +1055,30 @@ class SyncEngine:
                     acp_needed = (not os.path.isfile(acp_dst)) or (open(acp_dst, "rb").read() != acp_content)
 
                     if not file_changes_needed and not db_row_action and not comp_writes and not child_writes and not acp_needed:
-                        continue  # target already fully in sync for this session!
+                        # Target already fully in sync: record its fingerprint so the next run
+                        # can take the fast path without re-merging transcripts.
+                        if cache is not None and src_sig:
+                            cache_dst[tk] = {
+                                "file": target_file_stamp(target_dirs, sid),
+                                "row": row_stamp(target_existing_row),
+                            }
+                            cache.set(sid, src_sig, cache_dst)
+                        continue
 
                     # Backup target DB before first modification on this target in this pass
+                    # (incremental: content fingerprint skips unchanged DBs)
                     try:
                         if os.path.isfile(t.db_path) and (db_row_action or comp_writes or child_writes or file_changes_needed) and tk not in db_backup_done:
-                            bdir = self.backups_root / "db" / backup_pass_id
-                            bdir.mkdir(parents=True, exist_ok=True)
-                            snapshot_db(t.db_path, str(bdir / f"{tk}_workbuddy.db"))
+                            bres = backup_db_snapshot(self.base_dir, f"db/{tk}", t.db_path, source=t.label)
+                            if not bres.get("changed"):
+                                out["backups_skipped"] += 1
                             db_backup_done.add(tk)
                     except Exception as e:
                         report["warnings"].append(f"{t.label} 数据库备份失败，为安全起见跳过其写库: {e}")
                         self.log("WARN", f"{t.label} 数据库备份失败，跳过写库保护数据: {e}")
                         continue
 
-                    # Write files atomically (back up any replaced .jsonl first)
+                    # Write files atomically (back up any replaced .jsonl first, incrementally)
                     write_failed = False
                     try:
                         for d in target_dirs:
@@ -947,9 +1087,14 @@ class SyncEngine:
                             if os.path.isfile(pjsonl):
                                 try:
                                     if open(pjsonl, "rb").read() != final_bytes:
-                                        jb = self.backups_root / "jsonl" / backup_pass_id / t.key
-                                        jb.mkdir(parents=True, exist_ok=True)
-                                        shutil.copy2(pjsonl, jb / f"{sid}.jsonl.{abs(hash(d)) % 100000}.bak")
+                                        bres = backup_file(
+                                            self.base_dir,
+                                            f"jsonl/{t.key}/{sid}/{abs(hash(d)) % 100000}",
+                                            pjsonl,
+                                            source=t.label,
+                                        )
+                                        if not bres.get("changed"):
+                                            out["backups_skipped"] += 1
                                 except OSError:
                                     pass
                             atomic_write_bytes(pjsonl, final_bytes)
@@ -1027,6 +1172,21 @@ class SyncEngine:
                             else:
                                 out["updated"] += 1
                                 out["per_target"][tk]["updated"] += 1
+                            if cache is not None and src_sig:
+                                row_now = None
+                                try:
+                                    ro = sqlite3.connect(f"file:{t.db_path}?mode=ro", uri=True, timeout=5)
+                                    ro.row_factory = sqlite3.Row
+                                    r = ro.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+                                    row_now = dict(r) if r else None
+                                    ro.close()
+                                except Exception:
+                                    pass
+                                cache_dst[tk] = {
+                                    "file": target_file_stamp(target_dirs, sid),
+                                    "row": row_stamp(row_now),
+                                }
+                                cache.set(sid, src_sig, cache_dst)
                         except Exception as e:
                             report["warnings"].append(f"{t.label} 会话 {sid[:8]} 数据库事务写入失败（已回滚）: {e}")
                             self.log("WARN", f"{t.label} 数据库写入回滚保护: {e}")
@@ -1289,12 +1449,18 @@ class SyncEngine:
                     continue  # identical, skip
 
                 # Also need to handle stale extra files in dst? Keep non-conflicting extras (never delete user files!)
-                # Backup target skill folder before modifying
-                bdir = self.backups_root / "skills" / pass_ts / pk / "skills" / name
+                # Incremental backup of target skill folder before modifying:
+                # stable path + per-file SHA-256 check => unchanged backups are never rewritten.
+                bdir = self.backups_root / "skills" / "incremental" / pk / "skills" / name
                 try:
                     if os.path.isdir(dst_dir):
-                        os.makedirs(os.path.dirname(bdir), exist_ok=True)
-                        shutil.copytree(dst_dir, bdir, dirs_exist_ok=True)
+                        for rel, full in _walk_files(dst_dir).items():
+                            dst_bak = os.path.join(str(bdir), rel.replace("/", os.sep))
+                            os.makedirs(os.path.dirname(dst_bak), exist_ok=True)
+                            if os.path.isfile(dst_bak) and sha256_file(dst_bak) == sha256_file(full):
+                                out["backups_skipped"] = out.get("backups_skipped", 0) + 1
+                                continue
+                            shutil.copy2(full, dst_bak)
                 except Exception as e:
                     report["warnings"].append(f"备份 skill「{name}」失败，跳过写入保护原文件: {e}")
                     self.log("WARN", f"备份 skill「{name}」失败，跳过写入: {e}")

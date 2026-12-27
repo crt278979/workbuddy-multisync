@@ -15,11 +15,11 @@ START_MENU = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roami
 
 
 def readme_text() -> str:
-    return """WorkBuddy 分身同步管家 v1.1.0 使用说明
+    return """WorkBuddy 分身同步管家 v1.2.0 使用说明
 ==========================================
 
 一、桌面图标
-  • WorkBuddy 分身管家      —— 打开管理界面（四端状态、切换账号、立即同步信息、体检修复、跨账号接手续聊）
+  • WorkBuddy 分身管家      —— 打开管理界面（四端状态、切换账号、立即同步、体检修复、跨账号接手续聊）
   • WorkBuddy 国内分身      —— 先同步，再启动国内版分身（蓝色角标），并常驻托盘守护同步
   • WorkBuddy 国际分身      —— 先同步，再启动国际版分身（紫色角标），并常驻托盘守护同步
   原版桌面图标保持不变，继续正常使用即可。
@@ -43,9 +43,11 @@ def readme_text() -> str:
             python app_src\\main.py --switch-account <cn-main|cn-clone|ai-main|ai-clone> <UID>
 
 四、同步方式（默认手动）与删除同步
-  • 默认“手动同步”：点顶部「立即同步信息」即对四个实例做一次全量同步——无论四个实例是同一账号
-    还是不同账号、是否同时运行都可以手动同步。勾选选项栏「自动同步」可恢复定时（20 秒）+ 实例
-    启动/退出事件自动同步。
+  • 默认“手动同步”：点顶部「立即同步」或选项栏「自动同步」旁的「▶ 立即同步（手动）」即对四个实例
+    做一次同步——无论四个实例是同一账号还是不同账号、是否同时运行都可以手动同步。勾选「自动同步」
+    可恢复定时（20 秒）+ 实例启动/退出事件自动同步。
+  • 增量同步与增量备份：未变化的会话不再重复合并/校验/写入，未变化的数据库/正文/技能不再重复备份，
+    启动与同步速度大幅提升；他人电脑/用户文件夹下的聊天（空 cwd 或正文在 projects 之外）也能完整同步。
   • 删除同步：任意一端在客户端里删除会话后，下次同步会把该删除同步到其他实例（软删除）；
     若删除后另一端又继续聊过（更新时间更新），则以较新的续聊为准，不会被误删。
   • 正在生成中的会话会自动延后（保护 4013），下次同步补齐。
@@ -64,13 +66,11 @@ def readme_text() -> str:
 六、安全与备份
   • 所有写入采用 SQLite 事务 / 临时文件原子替换；正在生成或刚写入 4 秒内的会话自动跳过延后同步。
   • 写库前用 SQLite backup API 生成一致性整库快照；覆盖正文/技能/凭证前均自动备份。
-  • 备份位置：%LOCALAPPDATA%\\WorkBuddyMultiSync\\backups\\
-      db\\        每次写库前的整库快照（保留最近 20 次）
-      jsonl\\     被替换前的正文文件
-      skills\\    修改前的技能目录（保留最近 15 次）
-      repairs\\   体检修复前的备份
-      files\\     被替换的凭证/配置/账号切换前备份
-  • 恢复方法：先关闭对应 WorkBuddy 实例，再把备份文件复制回对应目录。
+  • 增量备份位置：%LOCALAPPDATA%\\WorkBuddyMultiSync\\backups\\cas\\（按 SHA-256 内容寻址去重，
+    每个逻辑文件保留最近 20 个版本，索引在 state\\backup_index.json；未变化内容不重复备份）。
+    兼容旧版目录：db\\、jsonl\\、skills\\（incremental）、repairs\\、files\\。
+  • 删除/归档不会销毁历史备份，并在 state\\deletions.jsonl 追加只增审计记录。
+  • 恢复方法：先关闭对应 WorkBuddy 实例，再把备份文件复制回对应目录；或用 backup_store.restore_version。
   • 日志位置：%LOCALAPPDATA%\\WorkBuddyMultiSync\\logs\\sync.log
 
 七、体检与修复
