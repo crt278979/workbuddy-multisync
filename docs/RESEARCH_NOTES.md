@@ -95,3 +95,29 @@
 - **命名互斥锁**：`Local\WorkBuddyMultiSync_SyncMutex` 防止 GUI 守护与命令行同时写。
 - **备份轮转**：DB 保留最近 20 次、技能保留最近 15 次。
 - **打包**：PyInstaller onefile windowed，依赖隔离在 `.build-deps`（`--paths`），产物约 19 MB；快捷方式通过 ctypes 调 `IShellLinkW`/`IPersistFile` 创建（PowerShell COM 在某些安全策略下会被拦截）。
+
+## 4. v1.3 调研：为什么“跨设备只显示一部分、最新数据没有”
+
+真实四端数据盘点（2026-12-28）发现三个被忽略的本地状态，它们都不在 `sessions` 表里，却直接决定“能不能看到 / 能不能上传最新内容”：
+
+| 位置 | 实测现象 | 后果 | 处理 |
+|---|---|---|---|
+| `workbuddy.db: workspaces(path PK, last_opened_at)` | `ai-clone` 仅 3 行，缺 `2026-12-27-12-26-00`、`2026-12-26-18-03-50` 等最新工作区登记（`cn-clone` 9 行） | 客户端侧边栏按 `workspaces` 分组显示会话；未登记目录下的会话在分身里“看不到”，看起来只同步了一部分且总是缺最新会话 | `_apply_workspace_rows`：把四端所有存在（`os.path.isdir`）的项目目录与各会话 `cwd` 合并登记，`last_opened_at` 取最大值；不存在的目录不登记 |
+| `session_turn_interruptions` / `session_model_switch_events` / `spaces` / `space_folders` | ai-main 有 3 条中断标记、7 条模型切换记录、1 条空间目录，ai-clone 为 0 / 3 / 0 | 同步来的对话缺少“已中断”标记、模型切换分隔与空间目录；AI 端 `space_folders` 只有 3 列（`space_id,path,sort_order`），CN 端 5 列 | `_sync_aux_session_tables`：按目标表实际列自适应写入（`_fit_row_for_table` 取列交集并补 NOT NULL 默认值），`session_model_switch_events.user_id` 映射为目标账号 uid |
+| `edge-sync-mapping-v4.db: edge_sync_mapping(session_id, conversation_id, msg_channel, created_at)` | `msg_channel` 形如 `convmsg:<账号uid>`。`ai-main`（当前 uid `4eeb4c5f`）的 10 条会话映射仍指向旧账号 `convmsg:d78765c6`（ai-clone 的账号） | 客户端 EdgeSync 认为这些会话已归属旧账号通道：当前账号下的新消息不会上传到当前账号云端，其他设备只能看到旧账号时期已上传的片段，最新消息缺失 | `_repair_edge_mappings`：对本地存在的会话，若 `msg_channel` 与当前 uid 不一致（或为空以外的旧值），**删除该映射行**（先备份 edge 库），客户端重启后按当前账号重建映射并重新上传完整本地正文 |
+
+### 4.1 借鉴的开源项目
+
+- **`xiaoliuzhuan666/workbuddy-account-migrate`**（GitHub）：跨账号迁移 WorkBuddy 数据的脚本。可复用的经验：
+  - 迁移不只要 `sessions` + `projects/*.jsonl`，还要同步 `workspaces` 表、`spaces`/`space_folders` 与附加会话表；
+  - `edge-sync-mapping*.db` 的 `msg_channel` 若仍指向旧账号，云端不会重传最新消息——迁移后必须清理旧账号映射让 EdgeSync 重新上传；
+  - `account-snapshot.json` 作为登录态权威、迁移前关闭客户端（WAL checkpoint）、迁移后重启客户端刷新内存缓存；
+  - 对 `user_id`、`cwd` 与 JSONL 内嵌路径做目标端重映射。
+- **`Harvey-Will/workbuddy-tools`**（GitHub）：强调迁移/写入前必须完全退出客户端（运行中会被阻止或缓存覆盖）、凭证使用 DPAPI/keyblob 解密校验。
+
+本项目的实现取舍：不直接搬运其代码，只借鉴“同步范围清单 + 云端映射重置 + 重启生效”的思路；所有写入仍走本项目的 SQLite 事务、整库备份与原子替换，并在重启客户端之前由本工具先同步再启动（`launch_profile(..., do_sync=True)`）。
+
+### 4.2 其它 v1.3 结论
+
+- **“合并校验未通过”根因**：真实健康会话（如 15.6 MB 的 `6061a25d…`）正文中间本身就有被取消/中断的 `function_call`（无配对结果）。旧校验器把它当成非法整段拒绝 → 已改为容忍中断调用，只在合并后未配对数量比来源增多时判失败，并回退采用“最完整/最新”的单一分支（`_pick_single_branch`）。
+- **进度/ETA**：以“预计耗时（毫秒）”为工作单位，阶段区间 prepare 0–5%、sessions 5–95%、skills 95–98%、finalize 98–99%；吞吐率按 `state/perf_stats.json` 的 EMA 标定，并对当前会话的 `session_started` 事件平滑推进，保证百分比单调且剩余时间估算稳定。

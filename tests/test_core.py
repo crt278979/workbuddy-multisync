@@ -379,6 +379,7 @@ def test_four_way_simulation():
     cfg = {
         "cross_brand": True, "sync_skills": True, "sync_user_config": True, "cross_brand_identity": False,
         "auto_daemon": False, "sync_interval_sec": 20, "repair_missing_cwd": True,
+        "delete_missing_cwd": False,  # this simulation explicitly tests missing-cwd repair
     }
     engine = SyncEngine(profiles=sim_profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
     rt = {k: {"running": False} for k in sim_profiles}

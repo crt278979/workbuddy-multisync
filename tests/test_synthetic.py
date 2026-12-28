@@ -143,6 +143,36 @@ CREATE TABLE skill_sync_meta (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE workspaces (
+    path TEXT PRIMARY KEY,
+    last_opened_at INTEGER NOT NULL
+);
+CREATE TABLE space_folders (
+    space_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sort_order INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    display_name TEXT,
+    PRIMARY KEY (space_id, path)
+);
+CREATE TABLE session_turn_interruptions (
+    session_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    reason_code TEXT,
+    presentation TEXT,
+    PRIMARY KEY (session_id, request_id)
+);
+CREATE TABLE session_model_switch_events (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    anchor_request_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    from_model_id TEXT NOT NULL,
+    from_model_name TEXT NOT NULL,
+    to_model_id TEXT NOT NULL,
+    to_model_name TEXT NOT NULL
+);
 """
 
 S_CN1 = "11111111-1111-4111-8111-111111111111"
@@ -551,7 +581,7 @@ def test_four_way_sync(tmp: Path, profiles: dict[str, InstanceProfile], meta: di
         "cross_brand_identity": False,
         "auto_daemon": False,
         "sync_interval_sec": 20,
-        "repair_missing_cwd": True,
+        "repair_missing_cwd": True, "delete_missing_cwd": False,
     }
     engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
     rt = {k: {"running": False} for k in profiles}
@@ -738,7 +768,7 @@ def test_account_vault():
         profiles, _meta = build_fixture(tmp)
         cfg = {
             "cross_brand": True, "sync_skills": False, "sync_user_config": True, "cross_brand_identity": False,
-            "auto_daemon": False, "sync_interval_sec": 20, "repair_missing_cwd": True, "auth_mode": "independent",
+            "auto_daemon": False, "sync_interval_sec": 20, "repair_missing_cwd": True, "delete_missing_cwd": False, "auth_mode": "independent",
         }
         engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
         rt = {k: {"running": False} for k in profiles}
@@ -852,7 +882,7 @@ def test_ai_home_isolation():
         profiles, _meta = build_fixture(tmp)
         cfg = {
             "cross_brand": True, "sync_skills": False, "sync_user_config": True, "cross_brand_identity": False,
-            "auto_daemon": False, "sync_interval_sec": 20, "repair_missing_cwd": True, "auth_mode": "independent",
+            "auto_daemon": False, "sync_interval_sec": 20, "repair_missing_cwd": True, "delete_missing_cwd": False, "auth_mode": "independent",
         }
         engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
         rt = {k: {"running": False} for k in profiles}
@@ -943,7 +973,7 @@ def test_deletion_propagation_and_manual_mode():
         profiles, _meta = build_fixture(tmp)
         cfg = {
             "cross_brand": True, "sync_skills": False, "sync_user_config": False, "cross_brand_identity": False,
-            "auto_daemon": True, "sync_mode": "manual", "sync_interval_sec": 20, "repair_missing_cwd": True,
+            "auto_daemon": True, "sync_mode": "manual", "sync_interval_sec": 20, "repair_missing_cwd": True, "delete_missing_cwd": False,
         }
         engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
         rt = {k: {"running": False} for k in profiles}
@@ -1024,7 +1054,7 @@ def test_foreign_user_folder_and_incremental():
         cfg = {
             "cross_brand": True, "sync_skills": False, "sync_user_config": False,
             "cross_brand_identity": False, "auto_daemon": False, "sync_interval_sec": 20,
-            "repair_missing_cwd": True, "auth_mode": "independent", "incremental_sync": True,
+            "repair_missing_cwd": True, "delete_missing_cwd": False, "auth_mode": "independent", "incremental_sync": True,
         }
         engine = SyncEngine(profiles=profiles, base_dir=str(tmp / "appdata"), log_cb=log, config=cfg)
         rt = {k: {"running": False} for k in profiles}
@@ -1078,6 +1108,416 @@ def test_foreign_user_folder_and_incremental():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_v13_features(tmp: Path):
+    """v1.3: progress/ETA, filtered sync, missing-cwd deletion, same-account dedupe,
+    personalisation persistence, interrupted tool-call tolerance & branch fallback."""
+    print("== 8. v1.3：进度/ETA、筛选同步、缺目录删除、同账号去重、个性化持久化、分叉回退 ==")
+    from wbms.auth_cfg import ensure_clone_auth_and_config
+    from wbms.launcher import launch_profile, same_account_conflict
+    from wbms.personalization import (
+        capture_preferences,
+        current_preferences_path,
+        load_snapshot,
+        restore_preferences,
+        sync_preferences_for_profile,
+    )
+    from wbms.progress import ProgressTracker
+    import wbms.launcher as launcher_mod
+
+    root = Path(tempfile.mkdtemp(prefix="wbms_v13_", dir=str(tmp)))
+    profiles, _meta = build_fixture(root)
+    cfg = {
+        "cross_brand": True,
+        "sync_skills": False,
+        "sync_user_config": True,
+        "cross_brand_identity": False,
+        "auto_daemon": False,
+        "sync_mode": "manual",
+        "sync_interval_sec": 20,
+        "repair_missing_cwd": True,
+        "delete_missing_cwd": True,
+        "dedupe_same_account": True,
+        "persist_preferences": True,
+        "auth_mode": "independent",
+        "incremental_sync": True,
+    }
+    base = root / "appdata"
+    engine = SyncEngine(profiles=profiles, base_dir=str(base), log_cb=lambda lv, m: None, config=cfg)
+    rt = {k: {"running": False} for k in profiles}
+
+    # ---- 8a. Progress tracker unit: monotonic percent, ETA present, stats persisted ----------
+    tr = ProgressTracker(base, None, reason="unit")
+    out: list[dict] = []
+    tr.cb = lambda s: out.append(dict(s))
+    tr.begin("准备")
+    time.sleep(0.02)
+    tr.add_session_plan({f"s{i}": 15.0 for i in range(10)}, 10)
+    tr.begin_stage("sessions")
+    for i in range(10):
+        tr.session_started(f"s{i}")
+        time.sleep(0.035)
+        tr.session_done(f"s{i}", 35.0)
+    mid = tr._snapshot()
+    assert 5 <= mid["percent"] <= 99 and mid["sessions_done"] == 10, mid
+    assert mid["eta_sec"] is not None and mid["eta_sec"] >= 0, mid
+    tr.end_stage("sessions")
+    tr.begin_stage("skills")
+    tr.end_stage("skills")
+    tr.finish(True)
+    assert tr._snapshot()["percent"] == 100
+    pcts = [s["percent"] for s in out]
+    assert pcts == sorted(pcts), f"percent must never go backwards: {pcts}"
+    assert (base / "state" / "perf_stats.json").is_file()
+    print("  进度/ETA 单元：百分比单调递增、剩余时间有估算、完成 100% 且标定数据已持久化 ✓")
+
+    # ---- 8b. Engine progress callback + missing-cwd auto-delete + empty-cwd foreign kept ----
+    snaps: list[dict] = []
+    engine.progress_cb = lambda s: snaps.append(dict(s))
+    # Add a foreign session with EMPTY cwd -> must be kept (not deleted)
+    now = int(time.time() * 1000)
+    s_foreign = "f1000000-0000-4000-8000-000000000001"
+    cn_cfg = Path(profiles["cn-main"].config_dir)
+    con = sqlite3.connect(profiles["cn-main"].db_path)
+    _insert_session(
+        con, id=s_foreign, cwd="", user_id=CN_UID, title="空目录的他人电脑聊天", status="completed",
+        created_at=now - 5000, updated_at=now - 1000, last_activity_at=now - 1000, deleted_at=None, transport="local",
+    )
+    con.commit()
+    con.close()
+    write_transcript(cn_cfg, s_foreign, "", build_transcript(s_foreign, "", ["来自另一台电脑的聊天"]))
+
+    rep = engine.sync_all(reason="v13-first", force_full=True, runtime=rt)
+    assert not rep["errors"], rep["errors"]
+    srep = rep["sessions"]
+    assert srep["deleted_missing_cwd"] == 1, srep
+    assert snaps and snaps[-1]["done"] and snaps[-1]["percent"] == 100, snaps[-1:]
+    assert [s["percent"] for s in snaps] == sorted(s["percent"] for s in snaps), "engine progress not monotonic"
+    assert rep["progress"]["percent"] == 100
+    # S_CN2 (cwd missing on disk) soft-deleted on CN side; S_CN1 alive; foreign empty-cwd kept everywhere
+    for key in ("cn-main", "cn-clone"):
+        if not os.path.isfile(profiles[key].db_path):
+            continue
+        c = sqlite3.connect(profiles[key].db_path)
+        c.row_factory = sqlite3.Row
+        r2 = c.execute("SELECT deleted_at FROM sessions WHERE id=?", (S_CN2,)).fetchone()
+        c.close()
+        assert r2 is not None and r2["deleted_at"] is not None, f"{key}: missing-cwd session must be soft-deleted"
+    for key, p in profiles.items():
+        if not os.path.isfile(p.db_path):
+            continue
+        c = sqlite3.connect(p.db_path)
+        rows = {r[0]: r[1] for r in c.execute("SELECT id, deleted_at FROM sessions")}
+        c.close()
+        assert rows.get(s_foreign) is None, f"{key}: empty-cwd foreign session must stay alive"
+        assert rows.get(S_CN1) is None, f"{key}: valid session lost"
+    print("  进度回调：同步过程推送单调进度并到 100% ✓；缺工作目录会话四端同步删除、空目录他人聊天保留 ✓")
+
+    # ---- 8c. Filtered sync: single session / time window ------------------------------------
+    s_a = "a1000000-0000-4000-8000-000000000001"
+    s_b = "b1000000-0000-4000-8000-000000000002"
+    ws_a = str(root / "workspace" / "alpha")
+    con = sqlite3.connect(profiles["cn-main"].db_path)
+    for sid, title in ((s_a, "筛选会话甲"), (s_b, "筛选会话乙")):
+        _insert_session(
+            con, id=sid, cwd=ws_a, user_id=CN_UID, title=title, status="completed",
+            created_at=now - 1000, updated_at=now, last_activity_at=now, deleted_at=None, transport="local",
+        )
+    con.commit()
+    con.close()
+    write_transcript(cn_cfg, s_a, ws_a, build_transcript(s_a, ws_a, ["筛选测试甲"]))
+    write_transcript(cn_cfg, s_b, ws_a, build_transcript(s_b, ws_a, ["筛选测试乙"]))
+
+    rep_a = engine.sync_all(reason="only-a", force_full=True, runtime=rt, only_session_ids=[s_a])
+    assert not rep_a["errors"], rep_a["errors"]
+    assert rep_a["sessions"]["filtered_out"] >= 1, rep_a["sessions"]
+    for key, p in profiles.items():
+        if key == "cn-main" or not os.path.isfile(p.db_path):
+            continue  # cn-main is the source and naturally holds both sessions
+        c = sqlite3.connect(p.db_path)
+        rows = {r[0] for r in c.execute("SELECT id FROM sessions WHERE deleted_at IS NULL")}
+        c.close()
+        assert s_a in rows, f"{key}: selected session not synced"
+        assert s_b not in rows, f"{key}: unselected session must not be synced"
+
+    # Time filter in the future -> nothing from the new sessions is synced
+    rep_f = engine.sync_all(reason="since-future", force_full=True, runtime=rt, since_ts=now + 60_000)
+    assert not rep_f["errors"], rep_f["errors"]
+    assert rep_f["sessions"]["sessions_written"] == 0, rep_f["sessions"]
+    # Time filter covering now -> S_B gets synced
+    rep_t = engine.sync_all(reason="since-recent", force_full=True, runtime=rt, since_ts=now - 5_000)
+    assert not rep_t["errors"], rep_t["errors"]
+    for key, p in profiles.items():
+        if not os.path.isfile(p.db_path):
+            continue
+        c = sqlite3.connect(p.db_path)
+        rows = {r[0] for r in c.execute("SELECT id FROM sessions WHERE deleted_at IS NULL")}
+        c.close()
+        assert s_b in rows, f"{key}: session within time window not synced"
+    print(f"  筛选同步：仅所选会话写入（跳过 {rep_a['sessions']['filtered_out']} 个）；时间窗口外 0 写入、窗口内正常同步 ✓")
+
+    # ---- 8d. Same-account original+clone dedupe ---------------------------------------------
+    engine.ensure_clone_ready("cn-clone", runtime=rt)  # fresh clone is seeded with the original's account
+    assert get_uid(profiles["cn-clone"]) == get_uid(profiles["cn-main"]) == CN_UID
+    rt_conflict = {
+        "cn-main": {"running": True, "pids": [11]},
+        "cn-clone": {"running": True, "pids": [22]},
+        "ai-main": {"running": False, "pids": []},
+        "ai-clone": {"running": False, "pids": []},
+    }
+    conflict = same_account_conflict(profiles, "cn-clone", rt_conflict)
+    assert conflict and conflict["clone"] == "cn-clone" and conflict["uid"] == CN_UID, conflict
+    assert same_account_conflict(profiles, "cn-clone", {"cn-main": {"running": False}, "cn-clone": {"running": True}}) is None
+
+    closed_calls = []
+    orig_close = launcher_mod.close_profile
+    orig_pwr = launcher_mod.profiles_with_runtime
+    launcher_mod.close_profile = lambda eng, key, log=None, wait_s=8.0: closed_calls.append(key) or True
+    launcher_mod.profiles_with_runtime = lambda profs: rt_conflict
+    try:
+        res = launch_profile(engine, "cn-clone", log=lambda lv, m: None, config=cfg, do_sync=False)
+        assert res.get("conflict") and res.get("closed_clone") and not res.get("ok"), res
+        assert closed_calls == ["cn-clone"], closed_calls
+        # Daemon polling path: detects and closes automatically, emits alert
+        from wbms.daemon import SyncDaemon
+
+        daemon = SyncDaemon(engine, cfg, on_log=lambda lv, m: None, on_status=lambda st: None)
+        alerts = []
+        daemon.on_alert = lambda a: alerts.append(a)
+        daemon._runtime = rt_conflict
+        daemon._handle_same_account(rt_conflict)
+        assert alerts and alerts[0]["type"] == "dup_account_closed" and alerts[0]["clone"] == "cn-clone", alerts
+        assert closed_calls.count("cn-clone") == 2, closed_calls
+    finally:
+        launcher_mod.close_profile = orig_close
+        launcher_mod.profiles_with_runtime = orig_pwr
+    print("  同账号重复登录：启动分身被拦截并自动关闭、守护轮询自动关分身并发出提示 ✓")
+
+    # ---- 8e. Personalisation persistence ----------------------------------------------------
+    cn_p = profiles["cn-main"]
+    pref_fp = Path(cn_p.config_dir) / "storage" / f"user-{CN_UID}-personal" / "global" / "preferences.json"
+    pref_fp.parent.mkdir(parents=True, exist_ok=True)
+    pref_fp.write_text(json.dumps({"theme": "dark", "appearanceTheme": "dark", "language": "zh"}, ensure_ascii=False), encoding="utf-8")
+    assert current_preferences_path(cn_p) == str(pref_fp)
+    assert capture_preferences(cn_p, reason="test")
+    assert load_snapshot(cn_p.key)["prefs"]["theme"] == "dark"
+    # Simulate a config refresh wiping the choice but adding a new client key
+    time.sleep(1.1)
+    pref_fp.write_text(json.dumps({"theme": "light", "appearanceTheme": "light", "brandNewKey": 1}, ensure_ascii=False), encoding="utf-8")
+    r = restore_preferences(cn_p, reason="test")
+    assert r["action"] == "restored", r
+    cur = json.loads(pref_fp.read_text(encoding="utf-8"))
+    assert cur["theme"] == "dark" and cur["appearanceTheme"] == "dark", cur
+    assert cur["brandNewKey"] == 1 and cur["language"] == "zh", cur
+    # Missing folder (new account) -> created from snapshot
+    time.sleep(1.1)
+    pref_fp.unlink()
+    r2 = restore_preferences(cn_p, reason="new-account")
+    assert r2["action"] == "created" and pref_fp.is_file(), r2
+    assert json.loads(pref_fp.read_text(encoding="utf-8"))["theme"] == "dark"
+    # Newer-wins: a live edit newer than the snapshot is captured, not overwritten
+    time.sleep(1.1)
+    pref_fp.write_text(json.dumps({"theme": "solarized"}, ensure_ascii=False), encoding="utf-8")
+    os.utime(pref_fp, (time.time() + 5, time.time() + 5))
+    assert sync_preferences_for_profile(cn_p) == "captured"
+    assert load_snapshot(cn_p.key)["prefs"]["theme"] == "solarized"
+    # Sync pass keeps personalisation even though config files are refreshed
+    rep_p = engine.sync_all(reason="prefs", force_full=False, runtime=rt)
+    assert not rep_p["errors"]
+    # Settled clone's settings.json is not clobbered by the original's (independent choices win)
+    cn_clone = profiles["cn-clone"]
+    c_set = Path(cn_clone.config_dir) / "settings.json"
+    o_set = Path(cn_p.config_dir) / "settings.json"
+    c_set.write_text(json.dumps({"theme": "dark", "enabledPlugins": {"a": True}}, ensure_ascii=False), encoding="utf-8")
+    o_set.write_text(json.dumps({"theme": "light", "enabledPlugins": {"a": False, "b": True}, "newKey": 7}, ensure_ascii=False), encoding="utf-8")
+    ensure_clone_auth_and_config(cn_clone, cn_p, base / "backups", clone_running=False, log=lambda lv, m: None)
+    merged_set = json.loads(c_set.read_text(encoding="utf-8"))
+    assert merged_set["theme"] == "dark", merged_set
+    assert merged_set["enabledPlugins"]["a"] is True and merged_set["enabledPlugins"]["b"] is True, merged_set
+    assert merged_set["newKey"] == 7, merged_set
+    print("  个性化设置：主题/皮肤快照保存、被重置后自动恢复、新键保留、较新改动以实际为准、独立分身配置不被原版覆盖 ✓")
+
+    # ---- 8f. Interrupted tool-call tolerance & diverged-branch fallback ---------------------
+    sid = "c1000000-0000-4000-8000-000000000001"
+    base_text = build_transcript(sid, ws_a, ["第一轮"])
+    objs, _, err = parse_jsonl_text(base_text)
+    assert not err
+    last_id = next(o["id"] for o in reversed(objs) if o.get("id"))
+    # An interrupted tool call (no result) followed by a later completed turn — real transcripts do this
+    interrupted = json.dumps(
+        {
+            "id": "fc-interrupted",
+            "parentId": last_id,
+            "timestamp": 1800000090000,
+            "type": "function_call",
+            "name": "Bash",
+            "callId": "call-interrupted",
+            "arguments": "{}",
+            "providerData": {"conversationRequestId": "req-interrupted"},
+            "sessionId": sid,
+        },
+        ensure_ascii=False,
+    )
+    t1 = base_text + interrupted + "\n"
+    t1 = append_turn("", sid, ws_a, "req-after", 1800000200000, t1)
+    ok1, err1 = validate_transcript_text(t1)
+    assert ok1, f"interrupted tool call must be tolerated: {err1}"
+    # Branch B continued one turn further than branch A
+    t2 = append_turn("", sid, ws_a, "req-later", 1800000300000, t1)
+    mt, minfo = merge_transcripts([(t1, str(cn_cfg)), (t2, str(cn_cfg))], sid, dst_plans_dir=f"__P__/{sid}")
+    assert minfo["ok"] and mt and "req-later" in mt, minfo
+    okm, errm = validate_transcript_text(mt)
+    assert okm, errm
+    # Truly diverged branches (each has its own extra turn): merge must still yield valid output
+    t3 = append_turn("", sid, ws_a, "req-branch-b", 1800000400000, t1)
+    mt2, minfo2 = merge_transcripts([(t2, str(cn_cfg)), (t3, str(cn_cfg))], sid, dst_plans_dir=f"__P__/{sid}")
+    assert minfo2["ok"] and mt2, minfo2
+    okm2, errm2 = validate_transcript_text(mt2)
+    assert okm2, errm2
+    print("  对话正文：中断的工具调用不再导致整段被拒；分叉分支合并/回退均产出合法且保留最新内容的正文 ✓")
+
+    # ---- 8g. Workspaces / aux tables / cross-account EdgeSync mapping -----------------------
+    from wbms.paths import norm_cmp
+
+    ws_a = str(root / "workspace" / "alpha")
+    ws_c = str(root / "workspace" / "gamma")
+    ws_missing = str(root / "workspace" / "does-not-exist")
+    s_c = "d1000000-0000-4000-8000-000000000001"
+
+    # Initialise the AI clone (real clones always have a full DB + own account)
+    engine.ensure_clone_ready("ai-clone", runtime=rt)
+    assert get_uid(profiles["ai-clone"]) == AI_UID, get_uid(profiles["ai-clone"])
+    # Real AI builds have a slimmer space_folders table (3 columns) — engine must adapt
+    for k in ("ai-main", "ai-clone"):
+        c = sqlite3.connect(profiles[k].db_path)
+        c.executescript(
+            "DROP TABLE IF EXISTS space_folders;"
+            "CREATE TABLE space_folders (space_id TEXT NOT NULL, path TEXT NOT NULL, "
+            "sort_order INTEGER NOT NULL, PRIMARY KEY (space_id, path));"
+        )
+        c.commit()
+        c.close()
+    # Wipe ai-clone's workspace registrations to prove they get rebuilt on sync
+    c = sqlite3.connect(profiles["ai-clone"].db_path)
+    c.execute("DELETE FROM workspaces")
+    c.commit()
+    c.close()
+
+    con = sqlite3.connect(profiles["cn-main"].db_path)
+    _insert_session(
+        con, id=s_c, cwd=ws_a, user_id=CN_UID, title="可见性测试会话", status="completed",
+        created_at=now - 900, updated_at=now, last_activity_at=now, deleted_at=None,
+        is_playground=0, model="shared-model", context_window=128000, transport="local", unread=0,
+        space_id="space-alpha",
+    )
+    con.executemany(
+        "INSERT OR REPLACE INTO workspaces (path, last_opened_at) VALUES (?, ?)",
+        [(os.path.normpath(ws_a), now), (os.path.normpath(ws_c), now - 1000), (os.path.normpath(ws_missing), now)],
+    )
+    con.execute(
+        "INSERT INTO session_turn_interruptions (session_id, request_id, reason_code, presentation) VALUES (?,?,?,?)",
+        (s_c, "req-int-1", "user_cancelled", None),
+    )
+    con.execute(
+        "INSERT INTO session_model_switch_events (id, session_id, user_id, anchor_request_id, created_at, "
+        "from_model_id, from_model_name, to_model_id, to_model_name) VALUES (?,?,?,?,?,?,?,?,?)",
+        ("sw-1", s_c, CN_UID, "anchor-1", now, "a", "A", "b", "B"),
+    )
+    con.execute(
+        "INSERT INTO space_folders (space_id, path, sort_order, type, display_name) VALUES (?,?,?,?,?)",
+        ("space-alpha", str(root / "workspace" / "alpha"), 0, "local", None),
+    )
+    con.commit()
+    con.close()
+    write_transcript(cn_cfg, s_c, ws_a, build_transcript(s_c, ws_a, ["可见性测试"]))
+
+    def _make_edge_db(cfg_dir, rows):
+        p = Path(cfg_dir) / "edge-sync-mapping-v4.db"
+        c = sqlite3.connect(p)
+        c.executescript(
+            "CREATE TABLE IF NOT EXISTS edge_sync_mapping (session_id TEXT NOT NULL PRIMARY KEY, "
+            "conversation_id TEXT NOT NULL, msg_channel TEXT NOT NULL, created_at INTEGER NOT NULL);"
+        )
+        c.executemany("INSERT OR REPLACE INTO edge_sync_mapping VALUES (?,?,?,?)", rows)
+        c.commit()
+        c.close()
+        return p
+
+    stale_ch = "convmsg:old-account-uid"
+    edge_dbs = {
+        "cn-main": _make_edge_db(
+            profiles["cn-main"].config_dir,
+            [(s_c, s_c, stale_ch, now), (S_CN1, S_CN1, f"convmsg:{CN_UID}", now)],
+        ),
+        "cn-clone": _make_edge_db(
+            profiles["cn-clone"].config_dir,
+            [(s_c, s_c, f"convmsg:{CN_UID}", now), (S_CN1, S_CN1, "convmsg:someone-else", now)],
+        ),
+        "ai-main": _make_edge_db(
+            profiles["ai-main"].config_dir,
+            [(s_c, s_c, stale_ch, now), (S_CN1, S_CN1, f"convmsg:{AI_UID}", now)],
+        ),
+        "ai-clone": _make_edge_db(
+            profiles["ai-clone"].config_dir,
+            [(s_c, s_c, f"convmsg:{AI_UID}", now), (S_CN1, S_CN1, "convmsg:old-ai-uid", now)],
+        ),
+    }
+
+    rep_g = engine.sync_all(reason="v13-visibility", force_full=False, runtime=rt)
+    assert not rep_g["errors"], rep_g["errors"]
+    sg = rep_g["sessions"]
+    assert sg["workspaces_added"] >= 2, sg  # ws_a + ws_c rebuilt on the wiped instance
+    assert sg["workspaces_added"] + sg["workspaces_updated"] >= 2, sg
+    assert sg["aux_rows_added"] >= 4, sg
+    assert sg["aux_detail"]["interruptions"] >= 1 and sg["aux_detail"]["switch_events"] >= 1, sg["aux_detail"]
+    assert sg["edge_mapping_reset"] == 4, sg
+
+    expect_uid = {"cn-main": CN_UID, "cn-clone": CN_UID, "ai-main": AI_UID, "ai-clone": AI_UID}
+    expect_kept = {
+        "cn-main": S_CN1,
+        "cn-clone": s_c,
+        "ai-main": S_CN1,
+        "ai-clone": s_c,
+    }
+    for key, p in profiles.items():
+        if not os.path.isfile(p.db_path):
+            continue
+        c = sqlite3.connect(p.db_path)
+        c.row_factory = sqlite3.Row
+        ws_paths = {norm_cmp(r["path"]) for r in c.execute("SELECT path FROM workspaces")}
+        assert norm_cmp(ws_a) in ws_paths and norm_cmp(ws_c) in ws_paths, f"{key}: workspace registration missing"
+        if key != "cn-main":  # cn-main holds the synthetic stale row as its source input
+            assert norm_cmp(ws_missing) not in ws_paths, f"{key}: non-existent workspace must not be registered"
+        r_int = c.execute(
+            "SELECT 1 FROM session_turn_interruptions WHERE session_id=? AND request_id=?", (s_c, "req-int-1")
+        ).fetchone()
+        assert r_int is not None, f"{key}: turn interruption row missing"
+        r_sw = c.execute("SELECT user_id FROM session_model_switch_events WHERE id=?", ("sw-1",)).fetchone()
+        assert r_sw is not None and r_sw["user_id"] == expect_uid[key], f"{key}: switch event uid not mapped"
+        r_sf = c.execute("SELECT path FROM space_folders WHERE space_id=?", ("space-alpha",)).fetchone()
+        assert r_sf is not None and norm_cmp(r_sf["path"]) == norm_cmp(ws_a), f"{key}: space folder missing"
+        r_sp = c.execute("SELECT 1 FROM spaces WHERE id=?", ("space-alpha",)).fetchone()
+        assert r_sp is not None, f"{key}: space row missing"
+        c.close()
+
+        ec = sqlite3.connect(edge_dbs[key])
+        emap = {r[0]: r[1] for r in ec.execute("SELECT session_id, msg_channel FROM edge_sync_mapping")}
+        ec.close()
+        kept_sid = expect_kept[key]
+        gone_sid = s_c if kept_sid == S_CN1 else S_CN1
+        assert emap.get(kept_sid) == f"convmsg:{expect_uid[key]}", f"{key}: current-account mapping must be kept ({emap})"
+        assert gone_sid not in emap, f"{key}: stale cross-account mapping must be removed ({emap})"
+
+    # Idempotent: nothing left to add/reset on the next pass
+    rep_g2 = engine.sync_all(reason="v13-visibility-2", force_full=False, runtime=rt)
+    assert not rep_g2["errors"], rep_g2["errors"]
+    sg2 = rep_g2["sessions"]
+    assert sg2["workspaces_added"] == 0 and sg2["workspaces_updated"] == 0, sg2
+    assert sg2["aux_rows_added"] == 0 and sg2["edge_mapping_reset"] == 0, sg2
+    print("  可见性：工作区登记补齐、附加会话表迁移（含 AI 精简表结构）、旧账号云端映射重置并幂等 ✓")
+
+    shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="wbms_synthetic_"))
     old_localappdata = os.environ.get("LOCALAPPDATA")
@@ -1094,6 +1534,7 @@ def main():
         test_ai_home_isolation()
         test_deletion_propagation_and_manual_mode()
         test_foreign_user_folder_and_incremental()
+        test_v13_features(tmp)
         print("\nALL SYNTHETIC TESTS PASSED")
     finally:
         if old_localappdata is None:

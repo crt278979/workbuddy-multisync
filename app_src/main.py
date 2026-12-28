@@ -38,11 +38,18 @@ def _acquire_guard_mutex(name: str):
     return h
 
 
-def cmd_sync_now() -> int:
+def cmd_sync_now(since_days=None, session_ids=None) -> int:
     from wbms.sync_engine import SyncEngine
 
     engine = SyncEngine()
-    rep = engine.sync_all(reason="命令行全量同步", force_full=True)
+    since_ts = None
+    if since_days is not None:
+        since_ts = int((time.time() - float(since_days) * 86400) * 1000)
+    only = [session_ids] if session_ids else None
+    if since_ts is not None or only:
+        rep = engine.sync_all(reason="命令行筛选同步", force_full=True, since_ts=since_ts, only_session_ids=only)
+    else:
+        rep = engine.sync_all(reason="命令行全量同步", force_full=True)
     print(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
     return 0 if not rep.get("errors") else 1
 
@@ -129,9 +136,9 @@ def cmd_prepare_clones() -> int:
     return 0
 
 
-def cmd_launch(brand: str) -> int:
+def cmd_launch(brand: str, do_sync: bool = True) -> int:
     from wbms.gui import run_tray_guard
-    from wbms.launcher import launch_with_sync, spawn_profile
+    from wbms.launcher import launch_profile, spawn_profile
     from wbms.profiles import profiles_with_runtime
     from wbms.sync_engine import SyncEngine
 
@@ -140,22 +147,27 @@ def cmd_launch(brand: str) -> int:
     guard_name = f"Local\\WBMS_Guard_{clone_key}"
     guard_handle = _acquire_guard_mutex(guard_name)
     if guard_handle is None:
-        # Guard already running: just ensure synced and make sure clone is running
+        # Guard already running: just ensure synced (if requested) and make sure clone is running
         engine.log("INFO", f"检测到已有 {engine.profiles[clone_key].label} 同步守护在运行，执行同步并检查进程")
         rt = profiles_with_runtime(engine.profiles)
         if not rt.get(clone_key, {}).get("running"):
-            engine.sync_all(reason="启动前同步(已有守护)", force_full=True, runtime=rt)
+            if do_sync:
+                engine.sync_all(reason="启动前同步(已有守护)", force_full=True, runtime=rt)
             try:
                 spawn_profile(engine.profiles[clone_key])
             except Exception as e:
                 engine.log("ERROR", f"启动失败: {e}")
-        else:
+        elif do_sync:
             engine.sync_all(reason="手动同步(已有守护)", force_full=False, runtime=rt)
         return 0
 
-    # First guard instance: pre-launch sync + launch clone, then tray guard loop
+    # First guard instance: optional pre-launch sync + launch clone, then tray guard loop
     try:
-        res = launch_with_sync(engine, clone_key, log=lambda lv, m: None, config=engine.config)
+        res = launch_profile(engine, clone_key, log=lambda lv, m: None, config=engine.config, do_sync=do_sync)
+        if res.get("conflict"):
+            engine.log("WARN", res.get("message") or "同账号重复登录，已自动关闭分身")
+            print(res.get("message") or "")
+            return 3
     except Exception as e:
         engine.log("ERROR", f"启动 {clone_key} 失败: {e}")
         return 1
@@ -196,7 +208,10 @@ def main(argv=None) -> int:
                 pass
     ap = argparse.ArgumentParser(prog="WorkBuddyMultiSync", add_help=True)
     ap.add_argument("--launch", choices=["cn", "ai"], help="启动对应分身（先同步，再启动，并常驻托盘同步守护）")
+    ap.add_argument("--launch-nosync", choices=["cn", "ai"], help="启动对应分身（不先同步，直接用现有数据启动）")
     ap.add_argument("--sync-now", action="store_true", help="执行一次全量同步后退出")
+    ap.add_argument("--sync-since-days", type=float, metavar="N", help="仅同步最近 N 天内有更新的会话（配合 --sync-now 使用）")
+    ap.add_argument("--sync-session", metavar="SID", help="仅同步指定会话 ID（配合 --sync-now 使用）")
     ap.add_argument("--verify", action="store_true", help="对 4 个实例做只读体检并输出结果")
     ap.add_argument("--prepare-clones", action="store_true", help="初始化/修复两个分身环境")
     ap.add_argument("--tray-only", action="store_true", help="仅启动后台同步守护托盘（开机自启用）")
@@ -212,14 +227,16 @@ def main(argv=None) -> int:
         return cmd_accounts()
     if args.switch_account:
         return cmd_switch_account(args.switch_account[0], args.switch_account[1])
-    if args.sync_now:
-        return cmd_sync_now()
+    if args.sync_now or args.sync_since_days is not None or args.sync_session:
+        return cmd_sync_now(since_days=args.sync_since_days, session_ids=args.sync_session)
     if args.verify:
         return cmd_verify()
     if args.prepare_clones:
         return cmd_prepare_clones()
     if args.launch:
-        return cmd_launch(args.launch)
+        return cmd_launch(args.launch, do_sync=True)
+    if args.launch_nosync:
+        return cmd_launch(args.launch_nosync, do_sync=False)
     if args.refresh_clone:
         return cmd_refresh_clone(args.refresh_clone)
     if args.tray_only:

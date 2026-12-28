@@ -17,7 +17,15 @@ from .cdp import reload_profile_window
 from .daemon import SyncDaemon
 from .db_util import snapshot_db, table_exists
 from .health import audit_profile, repair_profile
-from .launcher import CLONE_DEBUG_PORTS, close_profile, launch_with_sync, spawn_profile
+from .launcher import (
+    CLONE_DEBUG_PORTS,
+    close_profile,
+    launch_profile,
+    launch_with_sync,
+    launch_without_sync,
+    same_account_conflict,
+    spawn_profile,
+)
 from .model_map import load_model_catalog, resolve_model_for_target
 from .paths import app_home_dir, resource_dir
 from .profiles import (
@@ -83,8 +91,8 @@ class App:
         self.root = tk.Tk()
         self.root.title(f"{APP_DISPLAY_NAME} v{__version__}")
         self.root.configure(bg=BG)
-        self.root.geometry("1240x940")
-        self.root.minsize(1060, 780)
+        self.root.geometry("1280x980")
+        self.root.minsize(1100, 820)
         try:
             self.root.iconbitmap(_icon_path("manager"))
         except Exception:
@@ -107,18 +115,25 @@ class App:
         self.tray_icon = None
         self._closing = False
         self._tray_tip_shown = False
+        self._progress_visible = False
+        self._progress_hide_job = None
+        self._last_progress: Optional[dict] = None
 
         self.engine = SyncEngine(
             profiles=self.profiles,
             log_cb=lambda lv, msg: self.log_q.put((lv, msg)),
             config=self.config,
         )
+        # Progress snapshots from the sync engine are marshalled to the Tk thread via ui_q.
+        self.engine.progress_cb = lambda snap: self.ui_q.put(("progress", snap))
         self.daemon = SyncDaemon(
             self.engine,
             self.config,
             on_log=lambda lv, msg: self.log_q.put((lv, msg)),
             on_status=lambda st: self.ui_q.put(("status", st)),
         )
+        # Alerts (same-account clone auto-closed, etc.) -> message box on the Tk thread.
+        self.daemon.on_alert = lambda alert: self.ui_q.put(("alert", alert))
 
         self._build_style()
         self._build_ui()
@@ -171,6 +186,15 @@ class App:
         )
         st.map("Treeview", background=[("selected", "#24406b")], foreground=[("selected", TEXT)])
         st.configure("Vertical.TScrollbar", background=CARD, troughcolor=BG, bordercolor=BG, arrowcolor=MUTED)
+        st.configure(
+            "Sync.Horizontal.TProgressbar",
+            troughcolor=PANEL,
+            background=ACCENT,
+            bordercolor=PANEL,
+            lightcolor=ACCENT,
+            darkcolor=ACCENT,
+            thickness=10,
+        )
 
     # ------------------------------------------------------------------ helpers
     def _mk_btn(self, parent, text, command, kind="normal", small=False, width=None):
@@ -265,12 +289,32 @@ class App:
         btns = tk.Frame(right, bg=BG)
         btns.pack(side="top", anchor="e")
         self._mk_btn(btns, "⟳  立即同步", self.on_sync_now, "primary").pack(side="left", padx=(0, 8))
+        self._mk_btn(btns, "⛃  筛选同步…", self.on_sync_filter_dialog, "normal").pack(side="left", padx=(0, 8))
         self._mk_btn(btns, "刷新窗口", self.on_refresh_windows, "normal").pack(side="left", padx=(0, 8))
         self._mk_btn(btns, "备份目录", self.on_open_backups, "normal").pack(side="left")
+
+        # Sync progress row (hidden while idle; shown while a sync is running)
+        self.progress_frame = tk.Frame(root, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        pf_inner = tk.Frame(self.progress_frame, bg=PANEL)
+        pf_inner.pack(fill="x", padx=14, pady=7)
+        self.progress_label = tk.Label(
+            pf_inner,
+            text="准备同步…",
+            bg=PANEL,
+            fg=TEXT,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            anchor="w",
+        )
+        self.progress_label.pack(fill="x", pady=(0, 4))
+        self.progress_bar = ttk.Progressbar(
+            pf_inner, style="Sync.Horizontal.TProgressbar", mode="determinate", maximum=100, value=0
+        )
+        self.progress_bar.pack(fill="x")
 
         # Body container
         body = tk.Frame(root, bg=BG)
         body.pack(fill="both", expand=True, padx=22, pady=(2, 8))
+        self.body_frame = body
 
         # Section label + Cards grid (2x2)
         sec = tk.Frame(body, bg=BG)
@@ -302,7 +346,7 @@ class App:
         self.var_skills = tk.BooleanVar(value=bool(self.config.get("sync_skills", True)))
         self.var_cfg = tk.BooleanVar(value=bool(self.config.get("sync_user_config", True)))
         self.var_auto_sync = tk.BooleanVar(value=str(self.config.get("sync_mode", "manual")) == "auto")
-        self.var_cwd = tk.BooleanVar(value=bool(self.config.get("repair_missing_cwd", True)))
+        self.var_cwd = tk.BooleanVar(value=bool(self.config.get("delete_missing_cwd", True)))
         self.var_autostart = tk.BooleanVar(value=bool(self.config.get("auto_start_windows", False)))
         self.var_interval = tk.IntVar(value=int(self.config.get("sync_interval_sec", 20)))
 
@@ -334,8 +378,8 @@ class App:
         mk_check(opt_row1, "同步自定义 Skills", self.var_skills, "4 端 skills/ 目录按最新版本合并分发，SHA-256 校验，增量备份").pack(side="left", padx=(0, 16))
         mk_check(opt_row1, "同步用户配置/身份", self.var_cfg, "settings.json、mcp.json、SOUL.md/USER.md、全局记忆等同品牌同步").pack(side="left")
 
-        # Row 2 — repair + auto interval
-        mk_check(opt_row2, "自动修复缺失工作目录", self.var_cwd, "原工作目录被删除时（会导致 4011 静默打不开），自动映射到空间目录或恢复目录").pack(side="left", padx=(0, 16))
+        # Row 2 — missing-cwd policy + auto interval
+        mk_check(opt_row2, "工作目录已不存在的会话自动同步删除", self.var_cwd, "勾选（默认）：原工作目录已被删除的对话会在四端一起同步删除（有备份与删除审计）；取消勾选则保留并映射到恢复目录").pack(side="left", padx=(0, 16))
         tk.Label(opt_row2, text="自动同步间隔", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 6))
         sp = tk.Spinbox(
             opt_row2,
@@ -428,6 +472,7 @@ class App:
         )
         tgt.pack(side="left", padx=(4, 10))
         self._mk_btn(bar3, "同步并切换到目标实例继续此任务", self.on_continue_task, "primary").pack(side="left", padx=(0, 8))
+        self._mk_btn(bar3, "仅同步所选会话到四端", self.on_sync_selected_session, "normal").pack(side="left", padx=(0, 8))
         self._mk_btn(bar3, "刷新会话列表", self.refresh_session_catalog, "normal").pack(side="left")
         tk.Label(
             t3,
@@ -523,20 +568,20 @@ class App:
         row_sub = tk.Frame(inner, bg=CARD)
         row_sub.pack(fill="x")
         btns = {}
+        # v1.3: all four instances share the same launch model — sync-then-open or open directly.
+        verb = "启动分身" if p.is_clone else "启动原版"
+        btns["launch"] = self._mk_btn(row_main, f"{verb}（先同步）", lambda k=p.key: self.on_launch_profile(k, True), "primary", small=True)
+        btns["launch"].pack(side="left", padx=(0, 8))
+        btns["nosync"] = self._mk_btn(row_main, f"{verb}（不同步）", lambda k=p.key: self.on_launch_profile(k, False), "normal", small=True)
+        btns["nosync"].pack(side="left", padx=(0, 8))
+        btns["switch"] = self._mk_btn(row_main, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
+        btns["switch"].pack(side="left")
         if p.is_clone:
-            btns["launch"] = self._mk_btn(row_main, "启动分身（先同步）", lambda k=p.key: self.on_launch_clone(k), "primary", small=True)
-            btns["launch"].pack(side="left", padx=(0, 8))
-            btns["switch"] = self._mk_btn(row_main, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
-            btns["switch"].pack(side="left")
             btns["prepare"] = self._mk_btn(row_sub, "初始化/修复环境", lambda k=p.key: self.on_prepare_clone(k), "ghost", small=True)
             btns["prepare"].pack(side="left", padx=(0, 8))
             btns["close"] = self._mk_btn(row_sub, "关闭分身", lambda k=p.key: self.on_close_clone(k), "danger", small=True)
             btns["close"].pack(side="left")
         else:
-            btns["launch"] = self._mk_btn(row_main, "同步后打开原版", lambda k=p.key: self.on_launch_clone(k), "normal", small=True)
-            btns["launch"].pack(side="left", padx=(0, 8))
-            btns["switch"] = self._mk_btn(row_main, "切换账号…", lambda k=p.key: self.on_switch_account(k), "normal", small=True)
-            btns["switch"].pack(side="left")
             btns["close"] = self._mk_btn(row_sub, "关闭原版", lambda k=p.key: self.on_close_clone(k), "ghost", small=True)
             btns["close"].pack(side="left")
         return {
@@ -673,7 +718,13 @@ class App:
             s = rep.get("sessions") or {}
             sk = rep.get("skills") or {}
             self.status_right.configure(
-                text=f"上次同步 {st['last_sync_at']}（{rep.get('reason','')}）｜写入 {s.get('sessions_written',0)} · 增量命中 {s.get('cache_hits',0)} · 删除同步 {s.get('deleted',0)} · 延后 {s.get('deferred_active',0)} · 备份省略 {s.get('backups_skipped',0)} · {rep.get('duration_ms',0)}ms"
+                text=(
+                    f"上次同步 {st['last_sync_at']}（{rep.get('reason','')}）｜写入 {s.get('sessions_written',0)} · 增量命中 {s.get('cache_hits',0)}"
+                    f" · 删除同步 {s.get('deleted',0)} · 延后 {s.get('deferred_active',0)} · 备份省略 {s.get('backups_skipped',0)}"
+                    + (f" · 筛选跳过 {s.get('filtered_out',0)}" if s.get("filtered_out") else "")
+                    + (f" · 缺目录删除 {s.get('deleted_missing_cwd',0)}" if s.get("deleted_missing_cwd") else "")
+                    + f" · {rep.get('duration_ms',0)}ms"
+                )
             )
 
     def refresh_session_catalog(self):
@@ -760,7 +811,8 @@ class App:
                 "sync_user_config": bool(self.var_cfg.get()),
                 "auto_daemon": True,
                 "sync_mode": "auto" if bool(self.var_auto_sync.get()) else "manual",
-                "repair_missing_cwd": bool(self.var_cwd.get()),
+                "delete_missing_cwd": bool(self.var_cwd.get()),
+                "repair_missing_cwd": True,
                 "auto_start_windows": bool(self.var_autostart.get()),
                 "sync_interval_sec": iv,
             }
@@ -790,23 +842,348 @@ class App:
         except Exception:
             pass
 
+    # ------------------------------------------------------------------ progress
+    @staticmethod
+    def _fmt_eta(sec: Optional[float]) -> str:
+        if sec is None:
+            return "正在估算剩余时间…"
+        try:
+            s = float(sec)
+        except Exception:
+            return ""
+        if s <= 0.6:
+            return "即将完成"
+        if s < 60:
+            return f"剩余约 {int(round(s))} 秒"
+        m, rem = divmod(int(round(s)), 60)
+        return f"剩余约 {m} 分 {rem} 秒"
+
+    def _show_progress(self, snap: dict):
+        tk = self.tk
+        if not self._progress_visible:
+            try:
+                self.progress_frame.pack(fill="x", padx=22, pady=(0, 8), before=self.body_frame)
+            except Exception:
+                self.progress_frame.pack(fill="x", padx=22, pady=(0, 8))
+            self._progress_visible = True
+        if self._progress_hide_job is not None:
+            try:
+                self.root.after_cancel(self._progress_hide_job)
+            except Exception:
+                pass
+            self._progress_hide_job = None
+        pct = int(snap.get("percent") or 0)
+        try:
+            self.progress_bar.configure(value=pct)
+        except Exception:
+            pass
+        phase = snap.get("phase") or "同步中"
+        detail = snap.get("detail") or ""
+        eta_txt = self._fmt_eta(snap.get("eta_sec"))
+        elapsed = snap.get("elapsed_sec") or 0
+        if snap.get("done"):
+            ok = snap.get("ok", True)
+            self.progress_bar.configure(value=100)
+            self.progress_label.configure(
+                text=f"{'✓ 同步完成' if ok else '⚠ 同步结束（有警告/错误，详见日志）'} · 耗时 {elapsed:.1f} 秒",
+                fg=OK_GREEN if ok else AMBER,
+            )
+            self.status_hint.configure(text="")
+            # auto-hide after a short delay
+            self._progress_hide_job = self.root.after(2600, self._hide_progress)
+            return
+        self.progress_label.configure(
+            text=f"⟳ {phase}  {pct}%  ·  {eta_txt}  ·  已用 {elapsed:.1f} 秒" + (f"  ·  {detail}" if detail else ""),
+            fg=TEXT,
+        )
+        self.status_hint.configure(text=f"同步中 {pct}% · {eta_txt}")
+
+    def _hide_progress(self):
+        self._progress_hide_job = None
+        try:
+            self.progress_frame.pack_forget()
+        except Exception:
+            pass
+        self._progress_visible = False
+
     # ------------------------------------------------------------------ actions
     def on_sync_now(self):
         def job():
             rep = self.daemon.sync_now("手动同步信息", force_full=True)
-            s = rep.get("sessions", {}) or {}
-            sk = rep.get("skills", {}) or {}
-            self.log_q.put(
-                (
-                    "OK" if not rep.get("errors") else "ERROR",
-                    f"同步信息完成：写入 {s.get('sessions_written', 0)} 项次，删除同步 {s.get('deleted', 0)} 项次，"
-                    f"延后活跃 {s.get('deferred_active', 0)}，Skills 更新 {sk.get('skills_updated', 0)}",
-                )
-            )
+            self._after_sync_log(rep)
             self.ui_q.put(("refresh_cards", None))
             self.ui_q.put(("refresh_sessions", None))
 
         self._run_bg(job, "开始手动同步信息（四端全量，同账号/不同账号通用）…")
+
+    def _after_sync_log(self, rep: dict):
+        s = rep.get("sessions", {}) or {}
+        sk = rep.get("skills", {}) or {}
+        flt = rep.get("filter") or {}
+        f_note = ""
+        if flt.get("since_ts"):
+            f_note += f"，筛选时间之后 {s.get('filtered_out', 0)} 个会话跳过"
+        if flt.get("only_sessions"):
+            f_note += f"，仅同步指定 {len(flt['only_sessions'])} 个会话"
+        if s.get("deleted_missing_cwd"):
+            f_note += f"，缺工作目录删除 {s['deleted_missing_cwd']}"
+        if s.get("workspaces_added") or s.get("workspaces_updated") or s.get("aux_rows_added"):
+            f_note += (
+                f"，工作区登记 +{s.get('workspaces_added', 0)}，附加数据 +{s.get('aux_rows_added', 0)} 行"
+            )
+        if s.get("edge_mapping_reset"):
+            f_note += f"，云端映射重置 {s['edge_mapping_reset']} 条（重启后按当前账号重传）"
+        self.log_q.put(
+            (
+                "OK" if not rep.get("errors") else "ERROR",
+                f"同步信息完成：写入 {s.get('sessions_written', 0)} 项次，删除同步 {s.get('deleted', 0)} 项次，"
+                f"延后活跃 {s.get('deferred_active', 0)}，Skills 更新 {sk.get('skills_updated', 0)}{f_note}",
+            )
+        )
+
+    def _run_filtered_sync(self, reason: str, since_ts: Optional[int], only_session_ids: Optional[list]):
+        def job():
+            rep = self.daemon.sync_now(reason, force_full=True, since_ts=since_ts, only_session_ids=only_session_ids)
+            self._after_sync_log(rep)
+            self.ui_q.put(("refresh_cards", None))
+            self.ui_q.put(("refresh_sessions", None))
+
+        self._run_bg(job, f"开始{reason}…")
+
+    def on_sync_filter_dialog(self):
+        """Manual sync filter dialog: time range (last N days) and/or a single conversation."""
+        tk = self.tk
+        ttk = self.ttk
+        p = self.profiles.get("cn-main")
+        win = tk.Toplevel(self.root)
+        win.title("筛选同步 · 选择要导入的数据范围")
+        win.configure(bg=PANEL)
+        win.geometry("620x560")
+        win.transient(self.root)
+        win.grab_set()
+        try:
+            win.iconbitmap(_icon_path("manager"))
+        except Exception:
+            pass
+
+        tk.Label(
+            win,
+            text="① 按时间筛选：只同步该时间之后有更新的会话",
+            bg=PANEL,
+            fg=TEXT,
+            font=("Microsoft YaHei UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(16, 6))
+        var_time = tk.StringVar(value="all")
+        time_row = tk.Frame(win, bg=PANEL)
+        time_row.pack(fill="x", padx=18)
+        for val, txt in (
+            ("all", "全部"),
+            ("1", "近 1 天"),
+            ("3", "近 3 天"),
+            ("5", "近 5 天"),
+            ("7", "近 7 天"),
+            ("30", "近 30 天"),
+            ("custom", "自定义"),
+        ):
+            tk.Radiobutton(
+                time_row,
+                text=txt,
+                variable=var_time,
+                value=val,
+                bg=PANEL,
+                fg=TEXT,
+                activebackground=PANEL,
+                activeforeground=TEXT,
+                selectcolor="#0f172a",
+                font=("Microsoft YaHei UI", 9),
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 10))
+        var_days = tk.StringVar(value="3")
+        tk.Label(time_row, text="天数", bg=PANEL, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(4, 4))
+        tk.Spinbox(
+            time_row,
+            from_=1,
+            to=365,
+            width=4,
+            textvariable=var_days,
+            bg=CARD,
+            fg=TEXT,
+            buttonbackground=CARD,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left")
+
+        tk.Label(
+            win,
+            text="② 只导入某一个对话框（可选；选中后只同步这一个会话，忽略上面的时间条件）",
+            bg=PANEL,
+            fg=TEXT,
+            font=("Microsoft YaHei UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(14, 6))
+        search_row = tk.Frame(win, bg=PANEL)
+        search_row.pack(fill="x", padx=18, pady=(0, 6))
+        tk.Label(search_row, text="搜索标题：", bg=PANEL, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
+        var_q = tk.StringVar(value="")
+        ent = tk.Entry(
+            search_row,
+            textvariable=var_q,
+            bg=CARD,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            font=("Microsoft YaHei UI", 9),
+        )
+        ent.pack(side="left", fill="x", expand=True)
+
+        lb_frame = tk.Frame(win, bg=PANEL)
+        lb_frame.pack(fill="both", expand=True, padx=18, pady=(0, 8))
+        lb = tk.Listbox(
+            lb_frame,
+            bg="#0c0e13",
+            fg=TEXT,
+            selectbackground="#24406b",
+            selectforeground=TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            font=("Microsoft YaHei UI", 9),
+            activestyle="none",
+            exportselection=False,
+        )
+        lb.pack(side="left", fill="both", expand=True)
+        lsb = ttk.Scrollbar(lb_frame, orient="vertical", command=lb.yview)
+        lsb.pack(side="right", fill="y")
+        lb.configure(yscrollcommand=lsb.set)
+
+        try:
+            if not self.session_catalog:
+                self.refresh_session_catalog()
+        except Exception:
+            pass
+        catalog = list(self.session_catalog or [])
+        visible: list[dict] = []
+
+        def fill_list(*_a):
+            q = (var_q.get() or "").strip().lower()
+            lb.delete(0, "end")
+            visible.clear()
+            for it in catalog:
+                title = str(it.get("title") or it.get("custom_title") or "（无标题）")
+                if q and q not in title.lower():
+                    continue
+                ts = it.get("updated_at") or it.get("last_activity_at") or 0
+                try:
+                    ts_txt = time.strftime("%m-%d %H:%M", time.localtime(int(ts) / 1000.0)) if ts else "-"
+                except Exception:
+                    ts_txt = "-"
+                visible.append(it)
+                lb.insert("end", f"  {ts_txt}   {title[:44]}   · {str(it.get('sid') or it.get('id') or '')[:8]}")
+
+        fill_list()
+        var_q.trace_add("write", lambda *a: fill_list())
+
+        sel_row = tk.Frame(win, bg=PANEL)
+        sel_row.pack(fill="x", padx=18, pady=(0, 6))
+        var_sel = tk.StringVar(value="（未指定：按上面的时间条件同步）")
+
+        def on_pick(_e=None):
+            idx = lb.curselection()
+            if not idx:
+                return
+            it = visible[idx[0]]
+            sid = str(it.get("sid") or it.get("id") or "")
+            title = str(it.get("title") or it.get("custom_title") or "（无标题）")
+            var_sel.set(f"已选会话：{title[:36]}（{sid[:8]}）")
+
+        lb.bind("<<ListboxSelect>>", on_pick)
+        tk.Label(sel_row, textvariable=var_sel, bg=PANEL, fg=SOFT_BLUE, font=("Microsoft YaHei UI", 9), anchor="w").pack(side="left")
+
+        def clear_pick():
+            lb.selection_clear(0, "end")
+            var_sel.set("（未指定：按上面的时间条件同步）")
+
+        self._mk_btn(sel_row, "清除选择", clear_pick, "ghost", small=True).pack(side="right")
+
+        tk.Label(
+            win,
+            text="说明：时间筛选只影响「会话」，删除传播、Skills、账号/个性化设置照常处理；未选中的会话保持原样，不会被删除或覆盖。",
+            bg=PANEL,
+            fg=MUTED,
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=580,
+        ).pack(fill="x", padx=18, pady=(0, 8))
+
+        btn_row = tk.Frame(win, bg=PANEL)
+        btn_row.pack(fill="x", padx=18, pady=(0, 14))
+
+        def do_start():
+            idx = lb.curselection()
+            only_ids = None
+            since_ts = None
+            if idx:
+                it = visible[idx[0]]
+                sid = str(it.get("sid") or it.get("id") or "")
+                if sid:
+                    only_ids = [sid]
+            else:
+                mode = var_time.get()
+                if mode == "custom":
+                    try:
+                        days = max(1, min(365, int(var_days.get())))
+                    except Exception:
+                        days = 3
+                    since_ts = int((time.time() - days * 86400) * 1000)
+                elif mode != "all":
+                    try:
+                        days = int(mode)
+                    except Exception:
+                        days = 1
+                    since_ts = int((time.time() - days * 86400) * 1000)
+                if since_ts is None:
+                    # nothing selected at all: confirm full sync instead of silently doing everything
+                    from tkinter import messagebox
+
+                    if not messagebox.askyesno("确认", "你没有选择时间范围也没有选择会话，将执行四端全量同步。继续吗？", parent=win):
+                        return
+            reason_bits = []
+            if only_ids:
+                reason_bits.append("仅同步所选会话")
+            elif since_ts:
+                try:
+                    reason_bits.append("仅同步 " + time.strftime("%m-%d %H:%M", time.localtime(since_ts / 1000.0)) + " 之后的会话")
+                except Exception:
+                    reason_bits.append("按时间筛选同步")
+            reason = "筛选同步（" + "，".join(reason_bits or ["全量"]) + "）"
+            win.destroy()
+            self._run_filtered_sync(reason, since_ts, only_ids)
+
+        self._mk_btn(btn_row, "开始同步", do_start, "primary").pack(side="left", padx=(0, 8))
+        self._mk_btn(btn_row, "取消", win.destroy, "normal").pack(side="left")
+        ent.focus_set()
+
+    def on_sync_selected_session(self):
+        """Sync only the conversation selected in the cross-account continue tab."""
+        sel = self.sess_tree.selection()
+        if not sel:
+            from tkinter import messagebox
+
+            messagebox.showinfo("提示", "请先在上面的列表里选中一个会话，再点「仅同步所选会话到四端」。", parent=self.root)
+            return
+        sid = str(sel[0] or "")
+        if not sid:
+            self._log("WARN", "未能识别所选会话 ID，请用「筛选同步…」对话框选择会话")
+            return
+        self._run_filtered_sync("筛选同步（仅同步所选会话）", None, [sid])
 
     def on_refresh_windows(self):
         def job():
@@ -840,11 +1217,26 @@ class App:
 
         self._run_bg(job, f"正在初始化/修复 {self.profiles[key].label} 环境（复制 keyblob/配置/技能并同步会话）…")
 
-    def on_launch_clone(self, key: str):
+    def on_launch_profile(self, key: str, do_sync: bool = True):
+        """Unified launch for all four instances: with pre-sync or without sync."""
         def job():
             p = self.profiles[key]
             rt = self.daemon.get_runtime(force_poll=True)
             if rt.get(key, {}).get("running"):
+                # Same-account guard also applies when the clone is already running
+                if p.is_clone and self.config.get("dedupe_same_account", True):
+                    conflict = same_account_conflict(self.profiles, key, rt)
+                    if conflict:
+                        op = self.profiles[conflict["orig"]]
+                        close_profile(self.engine, key, log=lambda lv, m: self.log_q.put((lv, m)), wait_s=6.0)
+                        msg = (
+                            f"{p.label} 与 {op.label} 登录的是同一个账号「{conflict['nickname']}」，"
+                            f"已自动关闭 {p.label}。如需同时使用，请点「切换账号…」给分身换一个不同账号。"
+                        )
+                        self.log_q.put(("WARN", msg))
+                        self.ui_q.put(("alert", {"type": "dup_account_closed", "message": msg}))
+                        self.ui_q.put(("refresh_cards", None))
+                        return
                 self.log_q.put(("INFO", f"{p.label} 已在运行（PID {rt[key]['pids']}）"))
                 if p.is_clone:
                     port = CLONE_DEBUG_PORTS.get(key)
@@ -853,12 +1245,25 @@ class App:
                         self.log_q.put(("OK" if ok else "WARN", f"{p.label}: {msg}"))
                 self.ui_q.put(("refresh_cards", None))
                 return
-            res = launch_with_sync(self.engine, key, log=lambda lv, m: self.log_q.put((lv, m)), config=self.config)
-            self.ui_q.put(("refresh_cards", None))
-            if res.get("already_running"):
+            res = launch_profile(
+                self.engine, key, log=lambda lv, m: self.log_q.put((lv, m)), config=self.config, do_sync=do_sync
+            )
+            if res.get("conflict"):
+                self.ui_q.put(("alert", {"type": "dup_account_closed", "message": res.get("message") or ""}))
+            elif res.get("already_running"):
                 self.log_q.put(("INFO", f"{p.label} 已在运行"))
+            elif res.get("message"):
+                self.ui_q.put(("alert", {"type": "info", "message": res["message"]}))
+            self.ui_q.put(("refresh_cards", None))
 
-        self._run_bg(job, f"准备 {self.profiles[key].label}：同步数据并启动…")
+        self._run_bg(job, f"准备 {self.profiles[key].label}：" + ("同步数据并启动…" if do_sync else "跳过同步，直接启动…"))
+
+    def on_launch_clone(self, key: str):
+        """Backward-compatible alias (tray menu / shortcuts): sync then launch."""
+        self.on_launch_profile(key, True)
+
+    def on_launch_nosync(self, key: str):
+        self.on_launch_profile(key, False)
 
     def on_close_clone(self, key: str):
         def job():
@@ -1118,10 +1523,32 @@ class App:
                     self._render_audit(payload)
                 elif ev == "continue_done":
                     self._show_continue_done(payload)
+                elif ev == "progress":
+                    self._last_progress = payload
+                    self._show_progress(payload)
+                elif ev == "alert":
+                    self._handle_alert(payload)
         except queue.Empty:
             pass
         if not self._closing:
-            self.root.after(150, self._pump)
+            self.root.after(120, self._pump)
+
+    def _handle_alert(self, alert: dict):
+        if not alert:
+            return
+        from tkinter import messagebox
+
+        atype = alert.get("type")
+        msg = str(alert.get("message") or "")
+        if not msg:
+            return
+        try:
+            if atype == "dup_account_closed":
+                messagebox.showwarning("同账号重复登录已自动处理", msg, parent=self.root)
+            else:
+                messagebox.showinfo(APP_DISPLAY_NAME, msg, parent=self.root)
+        except Exception:
+            pass
 
     def _append_log(self, lv: str, msg: str):
         ts = time.strftime("%H:%M:%S")
@@ -1196,6 +1623,13 @@ class App:
         self._closing = True
         try:
             self.daemon.stop()
+        except Exception:
+            pass
+        # Save every instance's personalisation (theme/skin/preferences) on exit.
+        try:
+            from .personalization import capture_all_preferences
+
+            capture_all_preferences(self.profiles, log=lambda lv, m: None, reason="manager-exit")
         except Exception:
             pass
         if self._auto_sync_enabled():

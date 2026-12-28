@@ -182,7 +182,22 @@ def norm_cmp(p: str) -> str:
     return os.path.normpath(os.path.abspath(str(p))).lower()
 
 
-def list_workbuddy_processes() -> list[dict]:
+_PROC_CACHE: dict = {"ts": 0.0, "data": None}
+_PROC_CACHE_TTL = 1.5
+
+
+def list_workbuddy_processes(force: bool = False) -> list[dict]:
+    """Cached wrapper around the CIM process query (PowerShell spawn ~0.4s)."""
+    now = time.time()
+    if not force and _PROC_CACHE["data"] is not None and (now - _PROC_CACHE["ts"]) < _PROC_CACHE_TTL:
+        return [dict(x) for x in _PROC_CACHE["data"]]
+    res = _list_workbuddy_processes_raw()
+    _PROC_CACHE["ts"] = time.time()
+    _PROC_CACHE["data"] = res
+    return [dict(x) for x in res]
+
+
+def _list_workbuddy_processes_raw() -> list[dict]:
     """Return list of WorkBuddy main-process process dicts with attributed profile info.
 
     Uses a single CIM query; groups children to their main process so we know exactly

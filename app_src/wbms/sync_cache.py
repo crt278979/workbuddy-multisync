@@ -111,8 +111,27 @@ class SyncCache:
     def get(self, sid: str) -> Optional[dict]:
         return self.entries.get(sid)
 
-    def set(self, sid: str, src_sig: str, dst: dict) -> None:
-        self.entries[sid] = {"src_sig": src_sig, "dst": dst}
+    def set(self, sid: str, src_sig: str, dst: dict, last_ms: Optional[float] = None) -> None:
+        prev = self.entries.get(sid) or {}
+        entry = {"src_sig": src_sig, "dst": dst}
+        ms = last_ms if last_ms is not None else prev.get("last_ms")
+        if isinstance(ms, (int, float)) and ms > 0:
+            entry["last_ms"] = round(float(ms), 2)
+        self.entries[sid] = entry
+        self._dirty = True
+
+    def note_timing(self, sid: str, ms: float) -> None:
+        """Record the measured processing duration of a session (EMA) for ETA estimation."""
+        ms = max(0.2, float(ms))
+        ent = self.entries.get(sid)
+        if ent is None:
+            self.entries[sid] = {"src_sig": "", "dst": {}, "last_ms": round(ms, 2)}
+        else:
+            old = ent.get("last_ms")
+            if isinstance(old, (int, float)) and old > 0:
+                ent["last_ms"] = round(old * 0.5 + ms * 0.5, 2)
+            else:
+                ent["last_ms"] = round(ms, 2)
         self._dirty = True
 
     def drop(self, sid: str) -> None:

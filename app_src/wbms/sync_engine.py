@@ -25,6 +25,7 @@ from typing import Callable, Optional
 
 from .auth_cfg import ensure_clone_auth_and_config, inspect_auth_status, sync_auth_pair
 from .backup_store import backup_db_snapshot, backup_file, record_deletion
+from .progress import ProgressTracker, SessionProgressIter
 from .sync_cache import SyncCache, row_stamp, source_signature, target_file_stamp
 from .db_util import (
     build_session_row_for_target,
@@ -139,6 +140,12 @@ class SyncEngine:
         self.last_report: dict = {}
         self.sync_cache = SyncCache(self.base_dir)
         self._extra_idx: dict[str, dict[str, str]] = {}
+        self._loc_cache: dict[tuple, list[dict]] = {}
+        self._proj_dirs: dict[str, list[str]] = {}
+        # Optional callback(dict) receiving progress snapshots (percent / ETA / phase).
+        # Set by the GUI; CLI and headless callers leave it None.
+        self.progress_cb: Optional[Callable[[dict], None]] = None
+        self._active_tracker = None
 
     def log(self, level: str, msg: str) -> None:
         _default_log(level, msg)
@@ -216,15 +223,34 @@ class SyncEngine:
         runtime: Optional[dict] = None,
         sync_sessions: Optional[bool] = None,
         sync_skills: Optional[bool] = None,
+        since_ts: Optional[int] = None,
+        only_session_ids: Optional[list] = None,
     ) -> dict:
+        """Run a sync pass.
+
+        since_ts: epoch **milliseconds**; only sessions whose newest updated_at /
+            last_activity_at is at or after this time are synchronized (plus deletions
+            made after this time). ``None`` = no time filter (full scope).
+        only_session_ids: optional list of session ids; only these sessions are synced.
+        """
         with NamedMutex():
-            return self._sync_all_locked(
-                reason=reason,
-                force_full=force_full,
-                runtime=runtime,
-                sync_sessions=sync_sessions,
-                sync_skills=sync_skills,
-            )
+            self._active_tracker = None
+            try:
+                return self._sync_all_locked(
+                    reason=reason,
+                    force_full=force_full,
+                    runtime=runtime,
+                    sync_sessions=sync_sessions,
+                    sync_skills=sync_skills,
+                    since_ts=since_ts,
+                    only_session_ids=only_session_ids,
+                )
+            except Exception:
+                tr = getattr(self, "_active_tracker", None)
+                if tr is not None:
+                    with contextlib.suppress(Exception):
+                        tr.finish(ok=False)
+                raise
 
     def _sync_all_locked(
         self,
@@ -233,17 +259,29 @@ class SyncEngine:
         runtime: Optional[dict],
         sync_sessions: Optional[bool],
         sync_skills: Optional[bool],
+        since_ts: Optional[int] = None,
+        only_session_ids: Optional[list] = None,
     ) -> dict:
         t0 = time.time()
         cfg = self.config or load_user_config()
         # Rebuild the shallow "extra transcript" index once per sync pass so chats that
         # appeared in a user folder since the last run are discovered.
         self._extra_idx.clear()
+        self._loc_cache.clear()
+        self._proj_dirs.clear()
         if runtime is None:
             runtime = profiles_with_runtime(self.profiles)
 
         do_sess = cfg.get("sync_conversations", True) if sync_sessions is None else sync_sessions
         do_skills = cfg.get("sync_skills", True) if sync_skills is None else sync_skills
+
+        only_set: Optional[set] = None
+        if only_session_ids is not None:
+            only_set = {str(s).strip() for s in only_session_ids if str(s).strip()}
+
+        tracker = ProgressTracker(self.base_dir, self.progress_cb, reason=reason)
+        self._active_tracker = tracker
+        tracker.begin("准备同步：收录账号与数据库快照")
 
         report = {
             "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -253,8 +291,30 @@ class SyncEngine:
             "warnings": [],
             "errors": [],
             "duration_ms": 0,
+            "filter": {
+                "since_ts": int(since_ts) if since_ts is not None else None,
+                "only_sessions": sorted(only_set) if only_set is not None else None,
+            },
         }
         self.log("INFO", f"开始同步（{reason}）｜四端互通={'开' if cfg.get('cross_brand', True) else '关(仅同品牌对)'}")
+        if since_ts is not None:
+            try:
+                self.log("INFO", f"筛选：仅同步 {time.strftime('%Y-%m-%d %H:%M', time.localtime(int(since_ts) / 1000.0))} 之后有更新的会话")
+            except Exception:
+                self.log("INFO", f"筛选：仅同步时间戳 >= {since_ts} 的会话")
+        if only_set is not None:
+            self.log("INFO", f"筛选：仅同步指定的 {len(only_set)} 个会话")
+
+        # Keep every instance's personalisation (theme/skin/preferences.json) safe before any
+        # config refresh happens during this pass.
+        try:
+            from .personalization import capture_all_preferences
+
+            changed_prefs = capture_all_preferences(self.profiles, log=self.log, reason="sync")
+            if changed_prefs:
+                report["preferences_captured"] = changed_prefs
+        except Exception as e:
+            report["warnings"].append(f"个性化设置快照跳过: {e}")
 
         # Keep an account vault of everything seen in any instance (read-only for the instances
         # themselves). Credentials are NOT mirrored between instances by default: each instance
@@ -293,11 +353,21 @@ class SyncEngine:
                         report["warnings"].append(f"{p.label} 数据库快照读取失败（本轮跳过其读取）: {e}")
                         self.log("WARN", f"{p.label} 数据库快照读取失败: {e}")
 
+            tracker.begin_stage("sessions", "扫描会话目录")
             if do_sess:
                 try:
                     cache = self.sync_cache if cfg.get("incremental_sync", True) else None
                     report["sessions"] = self._sync_sessions_inner(
-                        snapshots, tmpdir, runtime, cfg, force_full=force_full, report=report, cache=cache
+                        snapshots,
+                        tmpdir,
+                        runtime,
+                        cfg,
+                        force_full=force_full,
+                        report=report,
+                        cache=cache,
+                        tracker=tracker,
+                        since_ts=since_ts,
+                        only_session_ids=only_set,
                     )
                     # Fill missing content-addressed blobs/file-history (attachments & rollback snapshots)
                     try:
@@ -307,14 +377,18 @@ class SyncEngine:
                 except Exception as e:
                     report["errors"].append(f"会话同步异常: {e}")
                     self.log("ERROR", f"会话同步异常（已中止本阶段，不影响其他模块）: {e}")
+            tracker.end_stage("sessions", "会话同步完成")
 
+            tracker.begin_stage("skills", "扫描自定义 Skills")
             if do_skills:
                 try:
                     report["skills"] = self._sync_skills_inner(snapshots, runtime, cfg, report)
                 except Exception as e:
                     report["errors"].append(f"Skills 同步异常: {e}")
                     self.log("ERROR", f"Skills 同步异常: {e}")
+            tracker.end_stage("skills", "Skills 同步完成")
 
+            tracker.begin_stage("finalize", "校验数据库并写入报告")
             # Cross-brand optional identity sync (off by default)
             if cfg.get("cross_brand_identity") and cfg.get("sync_user_config", True):
                 try:
@@ -323,6 +397,8 @@ class SyncEngine:
                     report["warnings"].append(f"跨品牌身份文件同步跳过: {e}")
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+            self._loc_cache.clear()
+            self._proj_dirs.clear()
 
         if cfg.get("incremental_sync", True) and not report["errors"]:
             try:
@@ -331,6 +407,9 @@ class SyncEngine:
                 report["warnings"].append(f"增量缓存保存跳过: {e}")
 
         report["duration_ms"] = int((time.time() - t0) * 1000)
+        tracker.end_stage("finalize", "写入同步报告")
+        tracker.finish(ok=not report["errors"])
+        report["progress"] = tracker._snapshot()
         self.last_report = report
         s = report["sessions"] or {}
         sk = report["skills"] or {}
@@ -340,6 +419,12 @@ class SyncEngine:
             f"删除同步 {s.get('deleted', 0)} 项次，延后活跃会话 {s.get('deferred_active', 0)} 项次｜Skills: 更新 {sk.get('skills_updated', 0)} 个，"
             f"校验 {'全部通过' if sk.get('verify_failures', 0) == 0 else '有失败需查看日志'}",
         )
+        if s.get("workspaces_added") or s.get("workspaces_updated") or s.get("aux_rows_added") or s.get("edge_mapping_reset"):
+            self.log(
+                "OK",
+                f"可见性与云端补齐：工作区登记 +{s.get('workspaces_added', 0)}/更新 {s.get('workspaces_updated', 0)}，"
+                f"附加会话数据 +{s.get('aux_rows_added', 0)} 行，云端映射重置 {s.get('edge_mapping_reset', 0)} 条",
+            )
         self._write_last_report()
         return report
 
@@ -379,12 +464,481 @@ class SyncEngine:
         finally:
             con.close()
 
-    def _locate_session_transcripts(self, p: InstanceProfile, sid: str, cwd: Optional[str]) -> list[dict]:
+    def _load_aux_rows(self, snap_path: str) -> dict:
+        """Load auxiliary metadata tables (workspaces / space folders / turn interruptions /
+        model-switch events) from a snapshot. Missing tables are tolerated (older builds)."""
+        out: dict = {"workspaces": {}, "space_folders": {}, "interruptions": {}, "switch_events": {}}
+        con = sqlite3.connect(f"file:{snap_path}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            if table_exists(con, "workspaces"):
+                for r in con.execute("SELECT * FROM workspaces"):
+                    d = dict(r)
+                    p = str(d.get("path") or "").strip()
+                    if p:
+                        out["workspaces"][norm_cmp(p)] = d
+            if table_exists(con, "space_folders"):
+                for r in con.execute("SELECT * FROM space_folders"):
+                    d = dict(r)
+                    if d.get("space_id") and d.get("path") is not None:
+                        out["space_folders"][(str(d["space_id"]), norm_cmp(str(d["path"])))] = d
+            if table_exists(con, "session_turn_interruptions"):
+                for r in con.execute("SELECT * FROM session_turn_interruptions"):
+                    d = dict(r)
+                    if d.get("session_id") and d.get("request_id"):
+                        out["interruptions"][(str(d["session_id"]), str(d["request_id"]))] = d
+            if table_exists(con, "session_model_switch_events"):
+                for r in con.execute("SELECT * FROM session_model_switch_events"):
+                    d = dict(r)
+                    if d.get("id"):
+                        out["switch_events"][str(d["id"])] = d
+        finally:
+            con.close()
+        return out
+
+    @staticmethod
+    def _fit_row_for_table(con: sqlite3.Connection, table: str, row: dict) -> dict:
+        """Intersect row with target table columns and fill NOT NULL columns lacking defaults."""
+        cols = table_columns(con, table)
+        vals = {k: v for k, v in row.items() if k in cols}
+        for r_c in con.execute(f"PRAGMA table_info('{table}')").fetchall():
+            name, typ, notnull, dflt = r_c[1], str(r_c[2] or ""), r_c[3], r_c[4]
+            if name in vals and vals[name] is not None:
+                continue
+            if notnull and dflt is None and name not in vals:
+                tu = typ.upper()
+                if "INT" in tu:
+                    vals[name] = 0
+                elif "REAL" in tu or "FLOA" in tu or "DOUB" in tu:
+                    vals[name] = 0.0
+                else:
+                    vals[name] = ""
+        return vals
+
+    @staticmethod
+    def _fallback_uid(snap_data: dict, catalog: dict) -> Optional[str]:
+        for _sid, src_pks in catalog.items():
+            for pk in src_pks:
+                r = (snap_data.get(pk, ({}, {}, {}))[0].get(_sid)) or {}
+                uid = r.get("user_id")
+                if uid:
+                    return str(uid)
+        return None
+
+    def _apply_workspace_rows(
+        self,
+        scope_keys: list[str],
+        snap_data: dict,
+        aux_data: dict,
+        catalog: dict,
+        effective_cwd_map: dict,
+        report: dict,
+        out: dict,
+        db_backup_done: set,
+    ) -> None:
+        """Register every existing project folder in each instance's `workspaces` table.
+
+        WorkBuddy lists conversations grouped by the folders registered in `workspaces`.
+        A session copied to another instance whose folder is not registered there stays
+        invisible in that instance's workspace list ("只显示一部分 / 最新会话看不到").
+        Mirror registrations and keep the newest last_opened_at per folder.
+        """
+        desired: dict[str, tuple[str, int]] = {}
+
+        def _offer(path: str, ts) -> None:
+            p = str(path or "").strip()
+            if not p:
+                return
+            try:
+                if not os.path.isdir(p):
+                    return
+                native = os.path.normpath(p)
+            except OSError:
+                return
+            key = norm_cmp(native)
+            try:
+                ts_i = int(ts or 0)
+            except (TypeError, ValueError):
+                ts_i = 0
+            prev = desired.get(key)
+            if prev is None or ts_i > prev[1]:
+                desired[key] = (native, ts_i)
+
+        for pk in scope_keys:
+            for _k, row in (aux_data.get(pk, {}).get("workspaces") or {}).items():
+                _offer(row.get("path"), row.get("last_opened_at"))
+        for sid, src_pks in catalog.items():
+            cwd = effective_cwd_map.get(sid) or ""
+            if not cwd:
+                continue
+            newest = 0
+            for pk in src_pks:
+                r = snap_data.get(pk, ({}, {}, {}))[0].get(sid) or {}
+                try:
+                    newest = max(
+                        newest,
+                        int(r.get("updated_at") or 0),
+                        int(r.get("last_activity_at") or 0),
+                    )
+                except (TypeError, ValueError):
+                    pass
+            _offer(cwd, newest)
+        if not desired:
+            return
+
+        for tk in scope_keys:
+            t = self.profiles[tk]
+            if not os.path.isfile(t.db_path):
+                continue
+            try:
+                ro = sqlite3.connect(f"file:{t.db_path}?mode=ro", uri=True, timeout=5)
+                if not table_exists(ro, "workspaces"):
+                    ro.close()
+                    continue
+                existing: dict[str, tuple[str, int]] = {}
+                for r in ro.execute("SELECT path, last_opened_at FROM workspaces"):
+                    existing[norm_cmp(str(r[0] or ""))] = (str(r[0] or ""), int(r[1] or 0))
+                ro.close()
+            except Exception:
+                continue
+            inserts = []
+            updates = []
+            for key, (native, ts) in desired.items():
+                cur = existing.get(key)
+                if cur is None:
+                    inserts.append((native, ts))
+                elif ts > cur[1]:
+                    updates.append((ts, cur[0]))
+            if not inserts and not updates:
+                continue
+            try:
+                if tk not in db_backup_done:
+                    bres = backup_db_snapshot(self.base_dir, f"db/{tk}", t.db_path, source=t.label)
+                    if not bres.get("changed"):
+                        out["backups_skipped"] += 1
+                    db_backup_done.add(tk)
+                with write_tx(t.db_path, timeout_s=15) as con:
+                    if inserts:
+                        con.executemany(
+                            "INSERT OR IGNORE INTO workspaces (path, last_opened_at) VALUES (?, ?)", inserts
+                        )
+                    if updates:
+                        con.executemany("UPDATE workspaces SET last_opened_at=? WHERE path=?", updates)
+                out["workspaces_added"] += len(inserts)
+                out["workspaces_updated"] += len(updates)
+                out["per_target"][tk]["workspaces_added"] = out["per_target"][tk].get("workspaces_added", 0) + len(inserts)
+            except Exception as e:
+                report["warnings"].append(f"{t.label} 工作区登记同步失败: {e}")
+        if out["workspaces_added"] or out["workspaces_updated"]:
+            self.log(
+                "INFO",
+                f"工作区登记已同步：新增 {out['workspaces_added']} 项、更新最近打开时间 {out['workspaces_updated']} 项"
+                "（解决部分工作区/最新会话在其它端看不到）",
+            )
+
+    def _sync_aux_session_tables(
+        self,
+        scope_keys: list[str],
+        snap_data: dict,
+        aux_data: dict,
+        catalog: dict,
+        report: dict,
+        out: dict,
+        db_backup_done: set,
+    ) -> None:
+        """Mirror per-session auxiliary rows: turn interruptions, model-switch events,
+        spaces and space folders (schema-adaptive: ai builds have fewer columns)."""
+        sids = set(catalog.keys())
+        if not sids:
+            return
+        interruptions: dict = {}
+        switch_events: dict = {}
+        space_folders: dict = {}
+        space_ids: set[str] = set()
+        spaces_src: dict[str, dict] = {}
+        for pk in scope_keys:
+            ax = aux_data.get(pk) or {}
+            for key, row in (ax.get("interruptions") or {}).items():
+                if key[0] in sids:
+                    interruptions.setdefault(key, row)
+            for eid, row in (ax.get("switch_events") or {}).items():
+                if row.get("session_id") in sids:
+                    switch_events.setdefault(eid, row)
+            for key, row in (ax.get("space_folders") or {}).items():
+                space_folders.setdefault(key, row)
+                space_ids.add(key[0])
+            for sp_id, sp_row in (snap_data.get(pk, ({}, {}, {}))[2] or {}).items():
+                spaces_src.setdefault(str(sp_id), sp_row)
+        for pk in scope_keys:
+            for sid in sids:
+                r = (snap_data.get(pk, ({}, {}, {}))[0].get(sid)) or {}
+                if r.get("space_id"):
+                    space_ids.add(str(r["space_id"]))
+        space_folders = {k: v for k, v in space_folders.items() if k[0] in space_ids}
+        if not (interruptions or switch_events or space_folders or space_ids):
+            return
+
+        for tk in scope_keys:
+            t = self.profiles[tk]
+            if not os.path.isfile(t.db_path):
+                continue
+            target_uid = get_uid(t) or self._fallback_uid(snap_data, catalog)
+            try:
+                ro = sqlite3.connect(f"file:{t.db_path}?mode=ro", uri=True, timeout=5)
+                ro.row_factory = sqlite3.Row
+                has_int = table_exists(ro, "session_turn_interruptions")
+                has_sw = table_exists(ro, "session_model_switch_events")
+                has_sf = table_exists(ro, "space_folders")
+                has_sp = table_exists(ro, "spaces")
+                existing_int = set()
+                if has_int:
+                    for r in ro.execute("SELECT session_id, request_id FROM session_turn_interruptions"):
+                        existing_int.add((str(r[0]), str(r[1])))
+                existing_sw = set()
+                if has_sw:
+                    for r in ro.execute("SELECT id FROM session_model_switch_events"):
+                        existing_sw.add(str(r[0]))
+                existing_sf = set()
+                if has_sf:
+                    for r in ro.execute("SELECT space_id, path FROM space_folders"):
+                        existing_sf.add((str(r[0]), norm_cmp(str(r[1] or ""))))
+                existing_sp = set()
+                if has_sp:
+                    for r in ro.execute("SELECT id FROM spaces"):
+                        existing_sp.add(str(r[0]))
+                ro.close()
+            except Exception:
+                continue
+
+            ins_int = [row for key, row in interruptions.items() if key not in existing_int]
+            ins_sw = [row for eid, row in switch_events.items() if eid not in existing_sw]
+            ins_sp = []
+            for sp_id in space_ids:
+                if sp_id in existing_sp:
+                    continue
+                src = spaces_src.get(sp_id)
+                if src:
+                    ins_sp.append((sp_id, dict(src)))
+            new_space_ids = existing_sp | {sp_id for sp_id, _ in ins_sp}
+            ins_sf = [
+                row
+                for key, row in space_folders.items()
+                if key not in existing_sf and key[0] in new_space_ids
+            ]
+            if not (ins_int or ins_sw or ins_sp or ins_sf):
+                continue
+
+            try:
+                if tk not in db_backup_done:
+                    bres = backup_db_snapshot(self.base_dir, f"db/{tk}", t.db_path, source=t.label)
+                    if not bres.get("changed"):
+                        out["backups_skipped"] += 1
+                    db_backup_done.add(tk)
+                added = {"interruptions": 0, "switch_events": 0, "space_folders": 0, "spaces": 0}
+                with write_tx(t.db_path, timeout_s=15) as con:
+                    for sp_id, src in ins_sp:
+                        row = dict(src)
+                        row["id"] = sp_id
+                        if target_uid:
+                            row["user_id"] = str(target_uid)
+                            if not row.get("device_id"):
+                                row["device_id"] = str(target_uid)
+                        vals = self._fit_row_for_table(con, "spaces", row)
+                        if not vals:
+                            continue
+                        cols = list(vals.keys())
+                        con.execute(
+                            f"INSERT OR IGNORE INTO spaces ({', '.join(chr(34)+c+chr(34) for c in cols)}) "
+                            f"VALUES ({', '.join('?' for _ in cols)})",
+                            [vals[c] for c in cols],
+                        )
+                        added["spaces"] += 1
+                    if ins_sf:
+                        for src in ins_sf:
+                            vals = self._fit_row_for_table(con, "space_folders", src)
+                            if not vals:
+                                continue
+                            cols = list(vals.keys())
+                            con.execute(
+                                f"INSERT OR IGNORE INTO space_folders ({', '.join(chr(34)+c+chr(34) for c in cols)}) "
+                                f"VALUES ({', '.join('?' for _ in cols)})",
+                                [vals[c] for c in cols],
+                            )
+                            added["space_folders"] += 1
+                    if ins_int:
+                        for src in ins_int:
+                            vals = self._fit_row_for_table(con, "session_turn_interruptions", src)
+                            if not vals:
+                                continue
+                            cols = list(vals.keys())
+                            con.execute(
+                                f"INSERT OR IGNORE INTO session_turn_interruptions "
+                                f"({', '.join(chr(34)+c+chr(34) for c in cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                                [vals[c] for c in cols],
+                            )
+                            added["interruptions"] += 1
+                    if ins_sw:
+                        for src in ins_sw:
+                            row = dict(src)
+                            if target_uid:
+                                row["user_id"] = str(target_uid)
+                            vals = self._fit_row_for_table(con, "session_model_switch_events", row)
+                            if not vals:
+                                continue
+                            cols = list(vals.keys())
+                            con.execute(
+                                f"INSERT OR IGNORE INTO session_model_switch_events "
+                                f"({', '.join(chr(34)+c+chr(34) for c in cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                                [vals[c] for c in cols],
+                            )
+                            added["switch_events"] += 1
+                total = sum(added.values())
+                if total:
+                    out["aux_rows_added"] += total
+                    for k2, v2 in added.items():
+                        out["aux_detail"][k2] = out["aux_detail"].get(k2, 0) + v2
+                    out["per_target"][tk]["aux_added"] = out["per_target"][tk].get("aux_added", 0) + total
+            except Exception as e:
+                report["warnings"].append(f"{t.label} 附加会话数据同步失败: {e}")
+        if out["aux_rows_added"]:
+            d = out["aux_detail"]
+            self.log(
+                "INFO",
+                f"附加会话数据已补齐 {out['aux_rows_added']} 行（中断标记 {d.get('interruptions', 0)}、"
+                f"模型切换记录 {d.get('switch_events', 0)}、空间目录 {d.get('space_folders', 0)}、空间 {d.get('spaces', 0)}）",
+            )
+
+    def _repair_edge_mappings(
+        self,
+        scope_keys: list[str],
+        catalog: dict,
+        report: dict,
+        out: dict,
+        db_backup_done: set,
+    ) -> None:
+        """Drop cross-account EdgeSync channel mappings so the client re-uploads full history.
+
+        WorkBuddy cloud sync keeps `edge-sync-mapping-v4.db: edge_sync_mapping(session_id,
+        conversation_id, msg_channel)`, where `msg_channel` is `convmsg:<account-uid>` of the
+        account that originally uploaded the conversation. A session mirrored from another
+        account/instance keeps the OLD account's channel, so the current account never
+        uploads its newer turns: other devices (跨设备) only see the old part and "最新数据没有".
+        Deleting the stale row makes EdgeSync rebuild the mapping for the current account and
+        re-upload the whole local transcript (approach borrowed from open-source
+        workbuddy-account-migrate).
+        """
+        sids = set(catalog.keys())
+        if not sids:
+            return
+        for tk in scope_keys:
+            t = self.profiles[tk]
+            uid = get_uid(t)
+            if not uid:
+                continue
+            expected = f"convmsg:{uid}".strip().lower()
+            edge_dbs: list[str] = []
+            for base_dir in (t.config_dir, t.user_data_dir):
+                try:
+                    if not base_dir or not os.path.isdir(base_dir):
+                        continue
+                    for fn in sorted(os.listdir(base_dir)):
+                        if fn.startswith("edge-sync-mapping") and fn.endswith(".db"):
+                            full = os.path.join(base_dir, fn)
+                            if full not in edge_dbs and os.path.isfile(full):
+                                edge_dbs.append(full)
+                except OSError:
+                    continue
+            for edb in edge_dbs:
+                try:
+                    ro = sqlite3.connect(f"file:{edb}?mode=ro", uri=True, timeout=5)
+                    if not table_exists(ro, "edge_sync_mapping"):
+                        ro.close()
+                        continue
+                    stale = []
+                    for r in ro.execute("SELECT session_id, msg_channel FROM edge_sync_mapping"):
+                        sid_v = str(r[0] or "")
+                        ch = str(r[1] or "").strip().lower()
+                        if sid_v in sids and ch and ch != expected:
+                            stale.append((sid_v, r[1]))
+                    ro.close()
+                except Exception:
+                    continue
+                if not stale:
+                    continue
+                try:
+                    key = f"edge/{tk}"
+                    if key not in db_backup_done:
+                        bres = backup_db_snapshot(self.base_dir, key, edb, source=t.label)
+                        if not bres.get("changed"):
+                            out["backups_skipped"] += 1
+                        db_backup_done.add(key)
+                    with write_tx(edb, timeout_s=15) as con:
+                        con.executemany(
+                            "DELETE FROM edge_sync_mapping WHERE session_id=? AND msg_channel=?", stale
+                        )
+                    out["edge_mapping_reset"] += len(stale)
+                    out["per_target"][tk]["edge_reset"] = out["per_target"][tk].get("edge_reset", 0) + len(stale)
+                except Exception as e:
+                    report["warnings"].append(f"{t.label} 云端同步映射重置失败: {e}")
+        if out["edge_mapping_reset"]:
+            self.log(
+                "INFO",
+                f"已重置 {out['edge_mapping_reset']} 条指向旧账号的云端会话映射：下次打开客户端时会按当前账号"
+                "重新上传完整对话（解决跨设备只显示一部分、最新消息缺失）",
+            )
+
+    @staticmethod
+    def _read_text_file(path: str) -> Optional[str]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="strict") as f:
+                return f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def _project_subdirs(self, p: InstanceProfile) -> list[str]:
+        """Cached list of project subdirectories for one profile within a sync pass."""
+        cfg_key = norm_cmp(p.config_dir)
+        cached = self._proj_dirs.get(cfg_key)
+        if cached is not None:
+            return cached
+        dirs: list[str] = []
+        if os.path.isdir(p.projects_dir):
+            try:
+                for entry in sorted(os.listdir(p.projects_dir)):
+                    full = os.path.join(p.projects_dir, entry)
+                    if os.path.isdir(full):
+                        dirs.append(full)
+            except OSError:
+                pass
+        self._proj_dirs[cfg_key] = dirs
+        return dirs
+
+    def _locate_session_transcripts(
+        self, p: InstanceProfile, sid: str, cwd: Optional[str], need_text: bool = True
+    ) -> list[dict]:
         """Find all real transcript locations for sid on profile p.
 
         Honors canonical + legacy-raw candidate dirs, .acp-session.json alias binding,
         and any projects subdir holding <sid>.jsonl so stale copies never hide updates.
+
+        Transcript bodies are only read when ``need_text`` is True (the incremental fast
+        path never needs them, which keeps warm syncs fast). Results are memoised per sync
+        pass, so repeated lookups for the same session/profile/cwd are free.
         """
+        cfg_key = norm_cmp(p.config_dir)
+        ck = (cfg_key, sid, norm_cmp(cwd) if cwd else "")
+        cached = self._loc_cache.get(ck)
+        if cached is not None:
+            if not need_text:
+                return [dict(x) for x in cached]
+            out = []
+            for x in cached:
+                y = dict(x)
+                if y.get("text") is None and y.get("main_path"):
+                    y["text"] = self._read_text_file(y["main_path"])
+                out.append(y)
+            return out
+
         found = []
         seen_dirs = set()
 
@@ -392,11 +946,7 @@ class SyncEngine:
         if cwd:
             for key in workspace_key_candidates(cwd):
                 candidate_dirs.append(os.path.join(p.projects_dir, key))
-        if os.path.isdir(p.projects_dir):
-            for entry in sorted(os.listdir(p.projects_dir)):
-                full = os.path.join(p.projects_dir, entry)
-                if os.path.isdir(full):
-                    candidate_dirs.append(full)
+        candidate_dirs.extend(self._project_subdirs(p))
 
         for d in candidate_dirs:
             dn = norm_cmp(d)
@@ -423,18 +973,11 @@ class SyncEngine:
             rollback_file = os.path.join(d, f"{sid}.file-rollback.ndjson")
             child_dir = os.path.join(d, sid)
             if main_path or os.path.isdir(child_dir) or os.path.isfile(acp_bind_file):
-                text = None
-                if main_path:
-                    try:
-                        with open(main_path, "r", encoding="utf-8", errors="strict") as f:
-                            text = f.read()
-                    except (OSError, UnicodeDecodeError):
-                        text = None
                 found.append(
                     {
                         "project_dir": d,
                         "main_path": main_path,
-                        "text": text,
+                        "text": None,
                         "child_dir": child_dir if os.path.isdir(child_dir) else None,
                         "acp_file": acp_bind_file if os.path.isfile(acp_bind_file) else None,
                         "rollback_file": rollback_file if os.path.isfile(rollback_file) else None,
@@ -449,17 +992,11 @@ class SyncEngine:
             extra = self._extra_transcript_index(p)
             alt = extra.get(sid)
             if alt and os.path.isfile(alt):
-                text = None
-                try:
-                    with open(alt, "r", encoding="utf-8", errors="strict") as f:
-                        text = f.read()
-                except (OSError, UnicodeDecodeError):
-                    pass
                 found.append(
                     {
                         "project_dir": os.path.dirname(alt),
                         "main_path": alt,
-                        "text": text,
+                        "text": None,
                         "child_dir": alt[:-6] if os.path.isdir(alt[:-6]) else None,
                         "acp_file": alt[:-6] + ".acp-session.json" if os.path.isfile(alt[:-6] + ".acp-session.json") else None,
                         "rollback_file": None,
@@ -467,7 +1004,19 @@ class SyncEngine:
                         "size": os.path.getsize(alt),
                     }
                 )
-        return found
+        if found:
+            # Only memoise positive results: a miss may become a hit later in the same pass
+            # (the sync itself writes transcripts into target profiles).
+            self._loc_cache[ck] = found
+        if not need_text:
+            return [dict(x) for x in found]
+        out = []
+        for x in found:
+            y = dict(x)
+            if y.get("main_path"):
+                y["text"] = self._read_text_file(y["main_path"])
+            out.append(y)
+        return out
 
     def _extra_transcript_index(self, p: InstanceProfile) -> dict[str, str]:
         key = norm_cmp(p.config_dir)
@@ -529,16 +1078,31 @@ class SyncEngine:
         force_full: bool,
         report: dict,
         cache: Optional[SyncCache] = None,
+        tracker: Optional[ProgressTracker] = None,
+        since_ts: Optional[int] = None,
+        only_session_ids: Optional[set] = None,
     ) -> dict:
         cross_brand = bool(cfg.get("cross_brand", True))
         repair_cwd = bool(cfg.get("repair_missing_cwd", True))
+        since_ms: Optional[int] = None
+        if since_ts is not None:
+            try:
+                since_ms = int(since_ts)
+            except (TypeError, ValueError):
+                since_ms = None
 
         snap_data: dict[str, tuple[dict, dict, dict]] = {}
+        aux_data: dict[str, dict] = {}
         for k, sp in snapshots.items():
             try:
                 snap_data[k] = self._load_snapshot_rows(sp)
             except Exception as e:
                 report["warnings"].append(f"{self.profiles[k].label} 快照解析失败: {e}")
+                continue
+            try:
+                aux_data[k] = self._load_aux_rows(sp)
+            except Exception:
+                aux_data[k] = {}
 
         # Build global catalog of session_ids (only non-deleted rows act as content sources)
         catalog: dict[str, list[str]] = {}
@@ -584,19 +1148,99 @@ class SyncEngine:
                 delete_plan[sid] = del_at
                 catalog.pop(sid, None)  # never re-insert a session deleted on another instance
 
+        # --- optional user filter: time window and/or explicit session ids (v1.3) --------
+        filtered_out = 0
+        if only_session_ids is not None or since_ms is not None:
+
+            def _keep_session(sid: str, src_pks: list[str]) -> bool:
+                if only_session_ids is not None and sid not in only_session_ids:
+                    return False
+                if since_ms is not None:
+                    newest = 0
+                    for pk in src_pks:
+                        r = snap_data.get(pk, ({}, {}, {}))[0].get(sid) or {}
+                        try:
+                            newest = max(
+                                newest,
+                                int(r.get("updated_at") or 0),
+                                int(r.get("last_activity_at") or 0),
+                            )
+                        except (TypeError, ValueError):
+                            pass
+                    if newest < since_ms:
+                        return False
+                return True
+
+            for sid in list(catalog.keys()):
+                if not _keep_session(sid, catalog[sid]):
+                    catalog.pop(sid, None)
+                    filtered_out += 1
+            if since_ms is not None:
+                for sid in list(delete_plan.keys()):
+                    if only_session_ids is not None and sid not in only_session_ids:
+                        delete_plan.pop(sid, None)
+                    elif int(delete_plan[sid]) < since_ms:
+                        delete_plan.pop(sid, None)
+
         out = {
             "total_catalog": len(catalog),
+            "filtered_out": filtered_out,
             "sessions_written": 0,
             "inserted": 0,
             "updated": 0,
             "deleted": 0,
+            "deleted_missing_cwd": 0,
             "deferred_active": 0,
             "skipped_invalid": 0,
             "cwd_repaired": 0,
             "cache_hits": 0,
             "backups_skipped": 0,
+            "workspaces_added": 0,
+            "workspaces_updated": 0,
+            "aux_rows_added": 0,
+            "aux_detail": {"interruptions": 0, "switch_events": 0, "space_folders": 0, "spaces": 0},
+            "edge_mapping_reset": 0,
             "per_target": {k: {"inserted": 0, "updated": 0, "deferred": 0, "deleted": 0} for k in self.profiles},
         }
+
+        # --- Sessions whose recorded working directory no longer exists ---------------
+        # User rule: if a conversation's working folder has been deleted, drop that
+        # conversation from every instance (soft delete, same propagation as a manual
+        # delete, with backup + audit record). Sessions with an EMPTY cwd (created on
+        # another machine / foreign user folder) are kept and repaired as before.
+        if cfg.get("delete_missing_cwd", True):
+            missing_ms = int(time.time() * 1000)
+            missing_titles: list[str] = []
+            for sid in list(catalog.keys()):
+                src_pks = catalog[sid]
+                ref_pk = max(
+                    src_pks,
+                    key=lambda k: max(
+                        int(snap_data[k][0][sid].get("updated_at") or 0),
+                        int(snap_data[k][0][sid].get("last_activity_at") or 0),
+                    ),
+                )
+                ref_row = snap_data[ref_pk][0][sid]
+                cwd = str(ref_row.get("cwd") or "").strip()
+                if not cwd or os.path.isdir(cwd):
+                    continue
+                del_at = missing_ms
+                for pk in src_pks:
+                    r = snap_data[pk][0].get(sid) or {}
+                    for k in ("updated_at", "last_activity_at"):
+                        try:
+                            del_at = max(del_at, int(r.get(k) or 0))
+                        except (TypeError, ValueError):
+                            pass
+                delete_plan[sid] = del_at
+                catalog.pop(sid, None)
+                out["deleted_missing_cwd"] += 1
+                missing_titles.append(str(ref_row.get("title") or ref_row.get("custom_title") or sid[:8])[:24])
+            if missing_titles:
+                shown = "、".join(missing_titles[:5]) + (" 等" if len(missing_titles) > 5 else "")
+                self.log("INFO", f"以下 {len(missing_titles)} 个会话的原工作目录已不存在，将同步删除：{shown}")
+                report["warnings"].append(f"原工作目录已删除的会话已同步删除 {len(missing_titles)} 个：{shown}")
+                out["total_catalog"] = len(catalog)
 
         # Per-pass merged transcript cache
         merged_cache: dict[str, Optional[str]] = {}
@@ -697,7 +1341,30 @@ class SyncEngine:
                 if valid_src:
                     sub_catalog[sid] = valid_src
 
-            for sid in sorted(sub_catalog.keys()):
+            # Register per-session work estimates so the progress bar / ETA can advance
+            # smoothly while this scope is processed.
+            if tracker is not None and sub_catalog:
+                avg_ms = float(tracker.stats.get("session_ms_avg", 45.0))
+                plan: dict[str, float] = {}
+                for sid in sub_catalog:
+                    ent = cache.entries.get(sid) if cache is not None else None
+                    ms = ent.get("last_ms") if isinstance(ent, dict) else None
+                    plan[sid] = float(ms) if isinstance(ms, (int, float)) and ms > 0 else avg_ms
+                tracker.add_session_plan(plan, len(sub_catalog))
+
+            def _sid_title(sid: str, _sub=sub_catalog, _sd=snap_data) -> str:
+                try:
+                    pk = _sub[sid][0]
+                    r = _sd[pk][0].get(sid) or {}
+                    return str(r.get("title") or r.get("custom_title") or sid[:8])[:28]
+                except Exception:
+                    return sid[:8]
+
+            sid_iter = sorted(sub_catalog.keys())
+            if tracker is not None or cache is not None:
+                sid_iter = SessionProgressIter(sid_iter, tracker, title_of=_sid_title, cache=cache)
+
+            for sid in sid_iter:
                 src_pks = sub_catalog[sid]
                 eff_cwd = effective_cwd_map.get(sid) or ""
 
@@ -711,25 +1378,26 @@ class SyncEngine:
                 )
                 ref_row = snap_data[ref_pk][0][sid]
 
-                # Collect transcript sources across scope (only non-empty texts or existing)
+                # Collect transcript locations across scope WITHOUT reading bodies yet
+                # (bodies are only read for sessions that actually need a merge).
                 locs_by_pk: dict[str, list[dict]] = {}
-                text_sources = []
                 for pk in src_pks:
                     p = self.profiles[pk]
-                    locs = self._locate_session_transcripts(p, sid, ref_row.get("cwd"))
+                    locs = self._locate_session_transcripts(p, sid, ref_row.get("cwd"), need_text=False)
                     # Also search with effective_cwd in case files landed there
-                    locs2 = self._locate_session_transcripts(p, sid, eff_cwd)
+                    locs2 = self._locate_session_transcripts(p, sid, eff_cwd, need_text=False)
                     seen_mp = {norm_cmp(x["main_path"]) for x in locs if x.get("main_path")}
                     for l in locs2:
                         if not l.get("main_path") or norm_cmp(l["main_path"]) not in seen_mp:
                             locs.append(l)
                     locs_by_pk[pk] = locs
-                    for l in locs:
-                        if l.get("text") is not None and l["text"]:
-                            text_sources.append((l["text"], p.config_dir))
 
                 # Skip importing brand-new empty+untitled sessions to other instances (avoids blank clutter)
-                has_nonempty_transcript = bool(text_sources)
+                has_nonempty_transcript = any(
+                    l.get("main_path") and (l.get("size") or 0) > 0
+                    for pk in src_pks
+                    for l in locs_by_pk.get(pk, [])
+                )
                 if not has_nonempty_transcript and not (ref_row.get("title") or ref_row.get("custom_title")):
                     # Still allow if already exists on some target (metadata sync), else skip
                     exists_anywhere = any(
@@ -787,6 +1455,15 @@ class SyncEngine:
                 # ----------------------------------------------------------------------
 
                 if sid not in merged_cache:
+                    # Bodies are read lazily only for sessions that miss the fast path.
+                    text_sources = []
+                    for pk in src_pks:
+                        p = self.profiles[pk]
+                        for l in locs_by_pk.get(pk, []):
+                            if l.get("main_path") and (l.get("size") or 0) > 0:
+                                txt = self._read_text_file(l["main_path"])
+                                if txt:
+                                    text_sources.append((txt, p.config_dir))
                     if text_sources:
                         # Merge once with a fixed plans-dir placeholder; per-target plan paths
                         # are rewritten from this canonical text below.
@@ -1191,8 +1868,29 @@ class SyncEngine:
                             report["warnings"].append(f"{t.label} 会话 {sid[:8]} 数据库事务写入失败（已回滚）: {e}")
                             self.log("WARN", f"{t.label} 数据库写入回滚保护: {e}")
 
+            # --- Shared metadata that must converge even when session rows are already in sync ---
+            # (fixes "跨设备只显示一部分 / 最新会话不见 / 最新消息没同步")
+            if cfg.get("sync_workspaces", True):
+                try:
+                    self._apply_workspace_rows(
+                        scope_keys, snap_data, aux_data, catalog, effective_cwd_map, report, out, db_backup_done
+                    )
+                except Exception as e:
+                    report["warnings"].append(f"工作区登记同步异常: {e}")
+            try:
+                self._sync_aux_session_tables(scope_keys, snap_data, aux_data, catalog, report, out, db_backup_done)
+            except Exception as e:
+                report["warnings"].append(f"附加会话数据同步异常: {e}")
+            if cfg.get("sync_cloud_mapping", True):
+                try:
+                    self._repair_edge_mappings(scope_keys, catalog, report, out, db_backup_done)
+                except Exception as e:
+                    report["warnings"].append(f"云端映射修复异常: {e}")
+
         # Post-sync DB quick_check for targets that received writes
         for tk in db_backup_done:
+            if tk not in self.profiles:
+                continue
             ok_q, msg_q = integrity_check(self.profiles[tk].db_path, full=False)
             if not ok_q:
                 report["errors"].append(f"{self.profiles[tk].label} 数据库 quick_check 异常: {msg_q}")
@@ -1292,14 +1990,8 @@ class SyncEngine:
             consider("user-display.json", os.path.join(p.config_dir, "user-display", f"{sid}.json"))
             consider("assistant-display.json", os.path.join(p.config_dir, "assistant-display", f"{sid}.json"))
 
-        # Content-addressed blobs & file-history (immutable files, fill missing only) handled separately
-        for pk in self.profiles.keys():
-            p = self.profiles[pk]
-            for sub in ("blobs", "file-history"):
-                for rel, full in _walk_files(os.path.join(p.config_dir, sub)).items():
-                    tag = f"{sub}/{rel}"
-                    dst_all_missing = True
-                    # store with pseudo-tag handled by caller via blobs sync method
+        # Content-addressed blobs & file-history (immutable files, fill missing only) are
+        # handled in bulk by sync_content_addressed(), not per session.
         return out
 
     def _collect_child_dir_files(self, sid: str, src_pks: list[str]) -> dict[str, str]:

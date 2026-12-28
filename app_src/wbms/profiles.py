@@ -486,6 +486,20 @@ def load_user_config() -> dict:
         #   (or explicitly launches/prepares an instance). "auto": periodic + on process events.
         "sync_mode": "manual",
         "repair_missing_cwd": True,
+        # User rule (v1.3): conversations whose recorded working directory no longer exists
+        # are deleted across all instances instead of being repaired to a fake folder.
+        "delete_missing_cwd": True,
+        # Same-brand original + clone both logged into the same account -> auto-close the clone.
+        "dedupe_same_account": True,
+        # Persist per-instance personalisation (theme/skin/preferences.json) across restarts
+        # and account switches.
+        "persist_preferences": True,
+        # Register every existing project folder in each instance's `workspaces` table so
+        # synced sessions are visible in the workspace list (fixes "只显示一部分").
+        "sync_workspaces": True,
+        # Reset EdgeSync cloud mappings that still point to another account so the client
+        # re-uploads the full, latest conversation under the current account.
+        "sync_cloud_mapping": True,
         "auto_start_windows": False,
         "install_clones": True,
         # "independent": each instance keeps its own login account (original stays on the old

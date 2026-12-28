@@ -60,6 +60,9 @@ class SyncDaemon:
         self.config = config
         self.on_log = on_log or _noop_log
         self.on_status = on_status or _noop_status
+        # Optional callback(alert_dict) for user-facing alerts (e.g. same-account clone closed)
+        self.on_alert = None
+        self._dup_handled: dict[str, tuple] = {}
         self.proc_poll_interval = proc_poll_interval
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -100,11 +103,11 @@ class SyncDaemon:
 
     def get_runtime(self, force_poll: bool = False) -> dict:
         if force_poll or not self._runtime:
-            self._poll_processes()
+            self._poll_processes(handle_dup=False)
         return self._runtime
 
-    def _poll_processes(self) -> None:
-        procs = list_workbuddy_processes()
+    def _poll_processes(self, handle_dup: bool = True) -> None:
+        procs = list_workbuddy_processes(force=True)
         self._proc_cache = procs
         rt = runtime_from_processes(self.engine.profiles, procs)
         for k, p in self.engine.profiles.items():
@@ -122,10 +125,79 @@ class SyncDaemon:
             capture_all(self.engine.profiles, backup_root=getattr(self.engine, "backups_root", None), log=self.on_log)
         except Exception:
             pass
+        # Keep personalisation snapshots (theme/skin/...) fresh while instances are running.
+        try:
+            from .personalization import capture_all_preferences
+
+            capture_all_preferences(self.engine.profiles, log=self.on_log, reason="poll")
+        except Exception:
+            pass
+        # Same-brand original + clone on the SAME account -> close the clone automatically.
+        if handle_dup:
+            try:
+                self._handle_same_account(rt)
+            except Exception as e:
+                self.on_log("WARN", f"同账号重复登录检测跳过: {e}")
         self._last_proc_poll = time.time()
         self._emit_status()
 
-    def sync_now(self, reason: str = "手动同步", force_full: bool = False, runtime: Optional[dict] = None) -> dict:
+    def _handle_same_account(self, rt: dict) -> None:
+        if not self.config.get("dedupe_same_account", True):
+            return
+        from .launcher import CLONE_KEYS, close_profile, same_account_conflict
+
+        for ck in CLONE_KEYS:
+            if ck not in self.engine.profiles:
+                continue
+            conflict = same_account_conflict(self.engine.profiles, ck, rt)
+            if not conflict:
+                self._dup_handled.pop(ck, None)
+                continue
+            pids = tuple(rt.get(ck, {}).get("pids") or ())
+            if self._dup_handled.get(ck) == pids:
+                continue
+            self._dup_handled[ck] = pids
+            cp = self.engine.profiles[ck]
+            op = self.engine.profiles[conflict["orig"]]
+            msg = (
+                f"检测到 {cp.label} 与 {op.label} 同时登录了同一账号「{conflict['nickname']}」，"
+                f"两者会互相抢占登录态。已自动关闭 {cp.label}；如需同时使用，请给分身切换另一个账号。"
+            )
+            self.on_log("WARN", msg)
+            try:
+                closed = close_profile(self.engine, ck, self.on_log, wait_s=6.0)
+            except Exception:
+                closed = False
+            self._dup_handled.pop(ck, None)
+            try:
+                if self._runtime.get(ck):
+                    self._runtime[ck]["running"] = not closed
+                    self._runtime[ck]["pids"] = [] if closed else self._runtime[ck].get("pids", [])
+            except Exception:
+                pass
+            try:
+                if self.on_alert:
+                    self.on_alert(
+                        {
+                            "type": "dup_account_closed",
+                            "clone": ck,
+                            "orig": conflict["orig"],
+                            "nickname": conflict["nickname"],
+                            "message": msg,
+                            "closed": bool(closed),
+                        }
+                    )
+            except Exception:
+                pass
+
+    def sync_now(
+        self,
+        reason: str = "手动同步",
+        force_full: bool = False,
+        runtime: Optional[dict] = None,
+        since_ts: Optional[int] = None,
+        only_session_ids: Optional[list] = None,
+    ) -> dict:
         """Thread-safe synchronous sync (also callable directly from GUI worker threads)."""
         with self._sync_lock:
             self._busy = True
@@ -142,7 +214,13 @@ class SyncDaemon:
                             runtime[k].update({kk: vv for kk, vv in v.items() if kk not in ("running", "pids")})
                         else:
                             runtime[k] = v
-                rep = self.engine.sync_all(reason=reason, force_full=force_full, runtime=runtime)
+                rep = self.engine.sync_all(
+                    reason=reason,
+                    force_full=force_full,
+                    runtime=runtime,
+                    since_ts=since_ts,
+                    only_session_ids=only_session_ids,
+                )
                 self._last_sync_ts = time.time()
                 self.status["last_sync_at"] = time.strftime("%H:%M:%S", time.localtime(self._last_sync_ts))
                 self.status["last_report"] = rep

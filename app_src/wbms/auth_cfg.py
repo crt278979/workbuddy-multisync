@@ -256,13 +256,23 @@ def ensure_clone_auth_and_config(
                         dst_obj = json.loads(open(d, "r", encoding="utf-8").read() or "{}")
                     except Exception:
                         dst_obj = {}
-                merged = deep_merge_config(src_obj, dst_obj) if isinstance(src_obj, dict) else src_obj
+                if clone_settled:
+                    # Independent clone: its own choices (theme, plugins, permissions…) win;
+                    # the original only fills keys the clone does not have yet.
+                    if isinstance(dst_obj, dict) and isinstance(src_obj, dict):
+                        merged = deep_merge_config(dst_obj, src_obj)
+                    else:
+                        merged = dst_obj or src_obj
+                else:
+                    merged = deep_merge_config(src_obj, dst_obj) if isinstance(src_obj, dict) else src_obj
                 payload = json.dumps(merged, ensure_ascii=False, indent=2).encode("utf-8")
                 if not os.path.isfile(d) or open(d, "rb").read() != payload:
                     _backup_file(d, backup_root, "settings")
                     atomic_write_bytes(d, payload)
                     res["actions"].append("已合并同步 settings.json（用户设置与插件开关）")
             else:
+                if clone_settled and os.path.isfile(d):
+                    continue  # never clobber an independent clone's own config files
                 if _safe_copy_atomic(s, d, backup_root, "settings", only_if_newer=False):
                     res["actions"].append(f"已同步配置 {fn}")
         except Exception as e:

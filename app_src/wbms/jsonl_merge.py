@@ -234,10 +234,6 @@ def _order_records_in_turn(recs: list[dict], raws: list[str]) -> tuple[list[dict
     n = len(recs)
     if n <= 1:
         return list(recs), list(raws)
-    key_to_idx = {}
-    for i, r in enumerate(recs):
-        k = _record_key(r, raws[i])
-        key_to_idx.setdefault(k, i)
     id_to_pos = {}
     for i, r in enumerate(recs):
         rid = read_string(r.get("id"))
@@ -281,11 +277,16 @@ def merge_transcripts(
     merged_text is None and caller MUST keep target file unchanged.
     """
     info: dict = {"ok": False, "sid": sid, "warnings": [], "merged_turns": 0, "merged_records": 0}
-    # Deduplicate identical sources first
+    # Deduplicate identical sources first (same transcript copied to several instances)
     per_source = []
+    seen_text_sha: set[str] = set()
     for text, src_cfg in sources:
         if text is None:
             continue
+        tsha = sha256_bytes(text.encode("utf-8"))
+        if tsha in seen_text_sha:
+            continue
+        seen_text_sha.add(tsha)
         objs, raws, err = parse_jsonl_text(text)
         if err:
             info["warnings"].append(f"来源存在不可安全合并的记录（已保护不覆盖）: {err}")
@@ -299,6 +300,9 @@ def merge_transcripts(
     all_records: dict[str, tuple[dict, str]] = {}
     # Collect block key -> source index -> list of (record, raw)
     block_map: dict[tuple, dict[int, list[tuple[dict, str]]]] = {}
+    src_texts: dict[int, str] = {}
+    src_keys: dict[int, set[str]] = {}
+    src_max_ts: dict[int, float] = {}
 
     for sidx, (objs, raws, src_cfg) in enumerate(per_source):
         src_plans = os.path.join(src_cfg, "plans", sid) if src_cfg else None
@@ -306,13 +310,17 @@ def merge_transcripts(
         local_raws = []
         for o, raw in zip(objs, raws):
             new_raw = _rewrite_line_paths(raw, sid, src_plans, dst_plans_dir)
-            try:
-                new_obj = json.loads(new_raw)
-                if not isinstance(new_obj, dict):
+            if new_raw != raw:
+                try:
+                    new_obj = json.loads(new_raw)
+                    if not isinstance(new_obj, dict):
+                        new_obj = o
+                        new_raw = raw
+                except Exception:
                     new_obj = o
-            except Exception:
+                    new_raw = raw
+            else:
                 new_obj = o
-                new_raw = raw
             local_objs.append(new_obj)
             local_raws.append(new_raw)
         # Dedup within source by record key (prefer most complete variant)
@@ -330,6 +338,9 @@ def merge_transcripts(
                 seen_local[k] = len(dedup_objs)
                 dedup_objs.append(o)
                 dedup_raws.append(r)
+        src_keys[sidx] = set(seen_local.keys())
+        src_max_ts[sidx] = max((_ts(o, 0.0) for o in dedup_objs), default=0.0)
+        src_texts[sidx] = ("\n".join(dedup_raws) + "\n") if dedup_raws else ""
         # Attach records to blocks
         src_blocks = _build_blocks(dedup_objs, dedup_raws)
         for blk in src_blocks:
@@ -344,7 +355,9 @@ def merge_transcripts(
         backbone = per_src[backbone_s]
         out_objs = [o for o, _ in backbone]
         out_raws = [r for _, r in backbone]
-        present_keys = {_record_key(o, r) for o, r in backbone}
+        key_to_i: dict[str, int] = {}
+        for i, (o, r) in enumerate(backbone):
+            key_to_i.setdefault(_record_key(o, r), i)
 
         # Merge records from other sources with same id: pick better variant in-place
         for sidx in sorted(per_src.keys()):
@@ -352,25 +365,23 @@ def merge_transcripts(
                 continue
             for o, r in per_src[sidx]:
                 k = _record_key(o, r)
-                if k in present_keys:
-                    for i in range(len(out_objs)):
-                        if _record_key(out_objs[i], out_raws[i]) == k:
-                            if _variant_score(o, r) > _variant_score(out_objs[i], out_raws[i]):
-                                out_objs[i] = o
-                                out_raws[i] = r
-                            break
+                i = key_to_i.get(k)
+                if i is not None:
+                    if _variant_score(o, r) > _variant_score(out_objs[i], out_raws[i]):
+                        out_objs[i] = o
+                        out_raws[i] = r
                 else:
                     # Insert after its parentId if parent is already in this block
                     insert_at = len(out_objs)
                     pid = read_string(o.get("parentId"))
                     if pid:
-                        for i, ro in enumerate(out_objs):
-                            if read_string(ro.get("id")) == pid:
-                                insert_at = i + 1
+                        for j in range(len(out_objs) - 1, -1, -1):
+                            if read_string(out_objs[j].get("id")) == pid:
+                                insert_at = j + 1
                                 break
                     out_objs.insert(insert_at, o)
                     out_raws.insert(insert_at, r)
-                    present_keys.add(k)
+                    key_to_i = {_record_key(oo, rr): ii for ii, (oo, rr) in enumerate(zip(out_objs, out_raws))}
 
         out_objs, out_raws = _order_records_in_turn(out_objs, out_raws)
         ts_candidates = [_ts(o, 0.0) for o in out_objs]
@@ -460,11 +471,77 @@ def merge_transcripts(
     )
     info["merged_turns"] = len(merged_blocks)
     info["merged_records"] = len(final_lines)
+    if ok:
+        # Merging diverged branches must never invent new dangling tool calls. Real single
+        # transcripts legitimately contain interrupted (unpaired) calls, so compare against
+        # the sources instead of rejecting any unpaired call outright.
+        src_unpaired = sum(_count_unpaired(objs) for objs, _r, _c in per_source)
+        merged_unpaired = _count_unpaired([json.loads(l) for l in final_lines])
+        if merged_unpaired > src_unpaired:
+            ok = False
+            v_err = f"合并后出现 {merged_unpaired - src_unpaired} 个多余的工具调用（分叉拼接错位）"
     info["ok"] = ok
     if not ok:
+        fb = _pick_single_branch(per_source, src_texts, src_keys, src_max_ts)
+        if fb is not None:
+            fb_idx, fb_text, fb_reason = fb
+            ok_fb, _err_fb = validate_transcript_text(fb_text)
+            if ok_fb:
+                info["ok"] = True
+                info["fallback"] = True
+                info["fallback_source"] = fb_idx
+                info["merged_records"] = fb_text.count("\n")
+                info["warnings"].append(
+                    f"多端内容已分叉，合并会错位（{v_err}）；已自动采用{fb_reason}的那一路完整分支，保证最新对话不丢"
+                )
+                return fb_text, info
         info["warnings"].append(f"合并结果未通过完整性校验，拒绝写入: {v_err}")
         return None, info
     return merged_text, info
+
+
+def _count_unpaired(objs: list[dict]) -> int:
+    calls: dict[str, int] = {}
+    results: set[str] = set()
+    for o in objs:
+        if not isinstance(o, dict):
+            continue
+        t = o.get("type")
+        if t == "function_call":
+            cid = o.get("callId") or o.get("id")
+            if isinstance(cid, str) and cid:
+                calls[cid] = calls.get(cid, 0) + 1
+        elif t == "function_call_result":
+            cid = o.get("callId") or o.get("id")
+            if isinstance(cid, str) and cid:
+                results.add(cid)
+    return sum(1 for cid, n in calls.items() if cid not in results)
+
+
+def _pick_single_branch(
+    per_source,
+    src_texts: dict[int, str],
+    src_keys: dict[int, set[str]],
+    src_max_ts: dict[int, float],
+) -> Optional[tuple[int, str, str]]:
+    """Choose one complete branch when branches cannot be merged losslessly.
+
+    Preference:
+      1. a source whose record-id set is a superset of every other source (lossless);
+      2. otherwise the source with the newest record timestamp (ties: most records).
+    """
+    idxs = [i for i in src_texts if src_texts.get(i)]
+    if not idxs:
+        return None
+    all_keys: set[str] = set()
+    for i in idxs:
+        all_keys |= src_keys.get(i, set())
+    supersets = [i for i in idxs if src_keys.get(i, set()) >= all_keys]
+    if supersets:
+        best = max(supersets, key=lambda i: (len(src_keys.get(i, set())), src_max_ts.get(i, 0.0), -i))
+        return best, src_texts[best], "内容最完整"
+    best = max(idxs, key=lambda i: (src_max_ts.get(i, 0.0), len(src_keys.get(i, set())), -i))
+    return best, src_texts[best], "最新"
 
 
 def validate_transcript_text(text: str) -> tuple[bool, Optional[str]]:
@@ -475,13 +552,7 @@ def validate_transcript_text(text: str) -> tuple[bool, Optional[str]]:
     if parts[-1] != "":
         return False, "文件未以换行符结尾"
     lines = [p for p in parts[:-1] if p.strip()]
-    ids: set[str] = set()
-    fc_callids: set[str] = set()
-    fr_callids: list[tuple[int, str]] = []
-    fc_positions: list[tuple[int, str]] = []
-    last_fr_pos = -1
-    last_real_user_pos = -1
-
+    objs: list[dict] = []
     for i, ln in enumerate(lines):
         try:
             o = json.loads(ln)
@@ -489,6 +560,15 @@ def validate_transcript_text(text: str) -> tuple[bool, Optional[str]]:
             return False, f"第 {i + 1} 行非法 JSON: {e}"
         if not isinstance(o, dict):
             return False, f"第 {i + 1} 行不是对象"
+        objs.append(o)
+    ids: set[str] = set()
+    fc_callids: set[str] = set()
+    fr_callids: list[tuple[int, str]] = []
+    fc_positions: list[tuple[int, str]] = []
+    last_fr_pos = -1
+    last_real_user_pos = -1
+
+    for i, o in enumerate(objs):
         rid = o.get("id")
         if isinstance(rid, str) and rid:
             if rid in ids:
@@ -512,21 +592,20 @@ def validate_transcript_text(text: str) -> tuple[bool, Optional[str]]:
                 if i > last_fr_pos:
                     last_fr_pos = i
 
+    fr_cids = {cid for _, cid in fr_callids}
     for pos, cid in fr_callids:
         if cid not in fc_callids:
             return False, f"工具结果缺少对应调用 callId: {cid}（会导致 11148 工具记录不完整）"
 
-    # Any unpaired function_call (in-flight turn) must appear after the last tool result (trailing tail)
-    unpaired_positions = [pos for pos, cid in fc_positions if not any(fr_c == cid for _, fr_c in fr_callids)]
-    if unpaired_positions and last_fr_pos >= 0 and min(unpaired_positions) < last_fr_pos:
-        return False, "存在被后续已完成工具轮次截断的未完成工具调用（分叉拼接错位）"
+    # NOTE: an unpaired function_call (no result) is tolerated: real WorkBuddy transcripts
+    # contain interrupted/cancelled tool calls in the middle of a conversation (verified on
+    # healthy live data). Only merge-time accounting detects calls invented by bad splicing.
 
     # Verify parentId acyclic & forward
-    pos_of_id = {}
-    chain_nodes = []
+    pos_of_id: dict[str, int] = {}
+    chain_nodes: list[dict] = []
     has_compact_node = False
-    for i, ln in enumerate(lines):
-        o = json.loads(ln)
+    for i, o in enumerate(objs):
         rid = o.get("id")
         if isinstance(rid, str) and rid and rid not in pos_of_id:
             pos_of_id[rid] = i
@@ -534,8 +613,7 @@ def validate_transcript_text(text: str) -> tuple[bool, Optional[str]]:
             chain_nodes.append(o)
             if o.get("logicalParentId") is not None and o.get("parentId") is None:
                 has_compact_node = True
-    for i, ln in enumerate(lines):
-        o = json.loads(ln)
+    for i, o in enumerate(objs):
         pid = o.get("parentId")
         if pid is not None and pid != "":
             if not isinstance(pid, str) or pid not in pos_of_id:

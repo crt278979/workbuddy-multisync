@@ -323,6 +323,11 @@ def apply_account(
     # Never lose the account currently in use on this instance.
     with contextlib.suppress(Exception):
         capture_profile(p, backup_root=backup_root, reason="before-switch", log=_noop_log)
+    # Keep this instance's personalisation (theme/skin/...) across the account switch.
+    with contextlib.suppress(Exception):
+        from .personalization import capture_preferences
+
+        capture_preferences(p, log=_noop_log, reason="before-switch")
 
     # Credential path the instance's client actually reads (CN: per-config auth; AI: global /
     # isolated clone home).
@@ -368,6 +373,11 @@ def apply_account(
     meta["last_applied_to"] = p.key
     with contextlib.suppress(Exception):
         atomic_write_text(str(meta_fp), json.dumps(meta, ensure_ascii=False, indent=2))
+    # Re-apply the instance's saved personalisation into the new account's folder
+    with contextlib.suppress(Exception):
+        from .personalization import restore_preferences
+
+        restore_preferences(p, log=log, reason="after-account-switch")
     label = meta.get("nickname") or uid[:8]
     log("OK", f"已把 {p.label} 的登录账号切换为「{label}」（UID {uid[:8]}…），凭证与账号快照已写入")
     return {"ok": True, "profile": p.key, "uid": uid, "nickname": meta.get("nickname") or "", "auth_file": af, "meta": meta}
